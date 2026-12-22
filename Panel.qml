@@ -25,7 +25,6 @@ Panel {
 
   readonly property color fg: Commons.Color.popups.text
   readonly property color dim: Util.alpha(fg, 0.6)
-  readonly property color accent: Commons.Color.accent
 
   // Requests per day, stacked busiest Worker first; days still to come are empty.
   readonly property var dayBars: {
@@ -516,12 +515,12 @@ Panel {
               spacing: Style.space(8)
               Label {
                 text: String.fromCodePoint(0xE792) // nf-dev-cloudflare
-                color: root.accent
+                color: Format.ORANGE
                 font.pixelSize: Style.font.title
                 anchors.verticalCenter: parent.verticalCenter
               }
               Label {
-                text: "Cloudflare"
+                text: "Usage & Spend"
                 font.bold: true
                 anchors.verticalCenter: parent.verticalCenter
               }

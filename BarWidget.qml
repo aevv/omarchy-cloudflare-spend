@@ -111,7 +111,8 @@ BarWidget {
         textFormat: Text.PlainText
         anchors.verticalCenter: parent.verticalCenter
         text: String.fromCodePoint(0xE792) // nf-dev-cloudflare
-        color: root.alerting ? button.activeColor : button.foreground
+        // The amount beside it turns red for an alert; a vertical bar has no room for one.
+        color: root.vertical && root.alerting ? button.activeColor : Format.ORANGE
         font.family: button.fontFamily
         font.pixelSize: Style.bar.iconFont
       }

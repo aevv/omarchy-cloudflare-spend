@@ -11,7 +11,7 @@ This is an independent plugin. It isn't affiliated with or endorsed by Cloudflar
 - Spend so far this period and a projection to the end of it. On Workers Free, how close you are to a daily limit instead. On contracts, usage only, as those prices aren't public.
 - Usage against the included amounts for Workers and Pages Functions, R2, D1, KV, Durable Objects, Queues, Workers AI, Containers and Builds, plus traffic for your domains.
 - Requests per day, and errors this period.
-- A red icon when a product passes 80% of an allowance or spend alert, or when many requests are failing.
+- The amount in the bar turns red (on a vertical bar, the icon) when a product passes 80% of an allowance or spend alert, or when many requests are failing.
 
 ## Requirements
 

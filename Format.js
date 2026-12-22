@@ -1,5 +1,8 @@
 .pragma library
 
+// Cloudflare's orange, the same in every theme.
+var ORANGE = "#f6821f"
+
 function money(value) {
   var v = Number(value) || 0
   if (v > 0 && v < 0.005) return "<$0.01"
