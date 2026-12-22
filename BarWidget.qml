@@ -13,13 +13,9 @@ BarWidget {
   readonly property var report: service ? service.report : null
   readonly property bool signedOut: status === "signed-out"
   readonly property bool alerting: signedOut || (report !== null && report.alerts.length > 0)
-  // Requests per hour as shares of the busiest hour. Scaled together with the list,
-  // since a separate maximum can still be stale when the Repeater makes its bars.
-  readonly property var spark: {
-    var hours = report ? report.hours.slice(-12) : [], max = 1
-    for (var i = 0; i < hours.length; i++) max = Math.max(max, hours[i].requests)
-    return hours.map(function(h) { return h.requests / max })
-  }
+  // Scaled together with the list, since a separate maximum can still be stale
+  // when the Repeater makes its bars.
+  readonly property var spark: report ? Format.spark(report) : []
 
   readonly property string amount: signedOut ? "sign in"
     : (report ? Format.barAmount(report) : (status === "loading" ? "…" : "–"))
@@ -117,7 +113,7 @@ BarWidget {
         font.pixelSize: Style.bar.iconFont
       }
 
-      // Worker requests per hour over the last twelve hours.
+      // Requests over the last twelve hours, or days for domains.
       Row {
         id: sparkRow
         visible: !root.vertical && !root.signedOut && root.spark.length > 0
@@ -142,7 +138,7 @@ BarWidget {
 
       Text {
         textFormat: Text.PlainText
-        visible: !root.vertical
+        visible: !root.vertical && text !== ""
         anchors.verticalCenter: parent.verticalCenter
         text: root.amount
         color: root.alerting ? button.activeColor : button.foreground

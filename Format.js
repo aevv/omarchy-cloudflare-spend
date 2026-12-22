@@ -54,16 +54,46 @@ function planName(plan) {
   return PLANS[plan] || PLANS.unknown
 }
 
-// What matters most on this account: spend, or how close a free account is to
-// a limit, or plain requests where the prices aren't known.
+// What matters most on this account: spend, how close a free account is to a
+// limit, plan fees, plain requests, or "none" if there is nothing to lead with.
 function focus(report) {
-  if (!report.priced) return "requests"
-  return report.plan === "free" && !(report.spend.total > 0) ? "limit" : "spend"
+  if (report.priced && (report.plan !== "free" || report.spend.total > 0)) return "spend"
+  if (report.priced && (report.closest || report.traffic === "workers")) return "limit"
+  if (report.priced && report.fees > 0) return "fees"
+  return report.traffic ? "requests" : "none"
+}
+
+// "$25.00 a month for Pro Plan", naming the dearest few.
+function fees(report) {
+  return ["month", "year"].map(function(every) {
+    var plans = report.plans.filter(function(p) { return p.every === every })
+    if (!plans.length) return ""
+    var names = plans.slice(0, 3).map(function(p) { return p.name + (p.count > 1 ? " ×" + p.count : "") })
+    if (plans.length > 3) names.push((plans.length - 3) + " more")
+    var sum = plans.reduce(function(n, p) { return n + p.price }, 0)
+    return money(sum) + " a " + every + " for " + names.join(", ")
+  }).filter(function(line) { return line })
+}
+
+// Whether anything here is billed by usage; traffic to domains isn't.
+function metered(report) {
+  return report.sections.some(function(s) { return s.key !== "domains" })
+}
+
+// The bar's small chart, as shares of its busiest moment: Worker requests per
+// hour, or per day for domains, which have no hourly figures here.
+function spark(report) {
+  var list = report.hours.length ? report.hours : report.days.filter(function(d) { return !d.future })
+  var recent = list.slice(-12).map(function(x) { return x.requests })
+  var max = Math.max.apply(null, [1].concat(recent))
+  return recent.map(function(n) { return n / max })
 }
 
 function barAmount(report) {
   var kind = focus(report)
+  if (kind === "none") return ""
   if (kind === "requests") return count(report.requests)
+  if (kind === "fees") return money(report.fees)
   if (kind === "limit") return percent(report.closest ? report.closest.share : 0)
   return money(report.spend.total)
 }
@@ -95,11 +125,12 @@ function values(list) {
   return list.map(value).join(" · ")
 }
 
-// A product that failed this time keeps its last good numbers, marked stale.
+// A product that failed this time keeps its last good numbers, marked stale. Not
+// one the login may not read: that won't pass, and old numbers would hide it.
 function keepLastGood(next, last) {
   if (!last || !next.account || next.account !== last.account) return next
   next.sections = next.sections.map(function(s) {
-    if (!s.error) return s
+    if (!s.error || s.denied) return s
     var old = last.sections.filter(function(o) { return o.key === s.key && !o.error })[0]
     if (!old) return s
     var kept = {}
@@ -108,8 +139,9 @@ function keepLastGood(next, last) {
     kept.alerts = []
     return kept
   })
-  // The daily chart belongs to Workers.
-  if (next.sections.some(function(s) { return s.key === "workers" && s.stale })) {
+  // The chart goes with the product it's about, unless Workers can lead instead.
+  if (next.traffic !== "workers" && next.sections.some(function(s) { return s.key === last.traffic && s.stale })) {
+    next.traffic = last.traffic
     next.days = last.days
     next.hours = last.hours
     next.requests = last.requests

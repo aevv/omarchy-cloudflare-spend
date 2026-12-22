@@ -81,6 +81,12 @@ class Failure(Exception):
         self.status, self.message = status, message
 
 
+class Denied(Failure):
+    """Signed in, but not allowed to read this. Trying again won't help."""
+    def __init__(self, message="This login or plan doesn't have permission to read this."):
+        super().__init__("error", message)
+
+
 def clean(value, size):
     """Text for the panel: short, and without control or direction-changing characters."""
     return re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069]", " ", str(value)[:size])
@@ -189,6 +195,11 @@ def classify(text):
     text = " ".join(re.sub(r"[┌│└●→]", " ", text).split())[:300]
     if re.search(r"ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|ETIMEDOUT|fetch failed|timed? ?out|network", text, re.I):
         return Failure("offline", "cf could not reach Cloudflare")
+    # Before the sign-in check: a refusal may suggest logging in, but the login itself works.
+    if re.search(r"\b403\b|forbidden", text, re.I):
+        return Denied()
+    if re.search(r"\b503\b|service unavailable", text, re.I):
+        return Failure("error", "Cloudflare is busy. This will be tried again.")
     if re.search(r"not (logged|signed) in|not authenticated|log ?in|401|unauthori[sz]ed|invalid_grant", text, re.I):
         return Failure("signed-out", "Sign in with cf")
     return Failure("error", "cf failed. Check the selected profile and its permissions.")
@@ -228,6 +239,12 @@ def login(profile):
         sys.exit(e.message)
     except OSError:
         sys.exit("Could not start Cloudflare sign-in")
+
+
+def in_keyring(source):
+    """Whether cf keeps this login encrypted, with its key in the system keyring.
+    That is cf's to read, so then every query goes through cf itself (see SQL)."""
+    return source.startswith("Encrypted file ")
 
 
 def cf(*args):
@@ -307,7 +324,8 @@ def named(cache, account, key, source, now):
     try:
         found = listing_pages(*source)
     except Failure as e:
-        if e.status == "signed-out":
+        # Other products can do without names, but domains are looked up by them.
+        if e.status == "signed-out" or (isinstance(e, Denied) and key == "domains"):
             raise
         return kept.get("list", [])
     cache[slot] = {"at": now.timestamp(), "list": plain_names(found)}
@@ -329,7 +347,7 @@ def token():
         try:
             found = json.loads(read_file(token_path(Login.source), private=True))["oauth_token"]
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            raise Failure("error", "cf is signed in, but keeps its login where this can't read it (the system keyring?). "
+            raise Failure("error", "cf is signed in, but keeps its login where this can't read it. "
                                    "Check login file permissions (0600) or set CLOUDFLARE_API_TOKEN.")
     # A line break would add headers of its own. Never put the value in a message.
     if not isinstance(found, str) or not re.fullmatch(r"[\x21-\x7e]{1,16384}", found):
@@ -360,12 +378,16 @@ def graphql(query, variables):
             break
         except urllib.error.HTTPError as e:
             e.close()
+            if e.code == 403:
+                raise Denied()
             raise Failure("signed-out" if e.code == 401 else "error", "Analytics API returned HTTP %d" % e.code)
         except (OSError, ValueError, http.client.HTTPException):  # a dropped connection: try once more
             if attempt == 2:
                 raise Failure("offline", "Couldn't reach Cloudflare for this")
     try:
         if body.get("errors"):
+            if re.search(r"not authorized|does not have access", json.dumps(body["errors"])[:5000], re.I):
+                raise Denied()
             raise Failure("error", "Analytics query failed")
         return body["data"]["viewer"]
     except (AttributeError, KeyError, IndexError, TypeError):
@@ -445,7 +467,8 @@ def spike(requests, errors):
 #
 # build(data, names, ctx) gets the query's result, the cf list and the Context,
 # and returns {"headline": [values], "rows": [...], "meters": [...]} plus
-# optional "alerts" and "note". No rows and no usage hides the section.
+# optional "alerts", "note" and "chart" (see daily). Without usage or spend the
+# section is hidden, even if the account has such resources.
 
 class Context:
     def __init__(self, now, start, end, plan="paid", r2_since=None):
@@ -456,6 +479,26 @@ class Context:
         # The first hours of a period would project wildly from almost nothing.
         self.elapsed = max((now - start) / (end - start), 1 / 31)
         self.hour = now.replace(minute=0, second=0, microsecond=0)
+
+
+def daily(ctx, entries):
+    """The panel's chart: requests per day of the period, split between the four
+    busiest names and the rest. entries: [(date, name, requests, errors)]."""
+    sums, found = {}, {}
+    for _, name, n, _ in entries:
+        sums[name] = sums.get(name, 0) + n
+    top = sorted(sums, key=lambda name: -sums[name])[:4]
+    empty = lambda: {"requests": 0, "errors": 0, "split": [0] * 5}
+    for date_, name, n, errors in entries:
+        entry = found.setdefault(date_, empty())
+        entry["requests"] += n
+        entry["errors"] += errors
+        entry["split"][top.index(name) if name in top else 4] += n
+    days, day = [], ctx.start.date()
+    while day < ctx.end.date():
+        days.append({"date": day.isoformat(), "future": day > ctx.now.date(), **found.get(day.isoformat(), empty())})
+        day += timedelta(days=1)
+    return {"hours": [], "days": days, "requests": sum(sums.values()), "errors": sum(e for _, _, _, e in entries)}
 
 
 WORKERS_QUERY = account_query("""
@@ -483,20 +526,8 @@ def build_workers(data, names, ctx):
     requests, errors = (sum(h[k] for h in hours[-2:]) for k in ("requests", "errors"))
     alerts = ["%d of %d Worker requests failed in the last two hours" % (errors, requests)] if spike(requests, errors) else []
 
-    top = [name for name, _ in ranked[:4]]
-    found = {}
-    for row in data["workers"]:
-        entry = found.setdefault(row["dimensions"]["date"], {"requests": 0, "errors": 0, "split": [0] * 5})
-        n, name = row["sum"].get("requests") or 0, row["dimensions"]["scriptName"]
-        entry["requests"] += n
-        entry["errors"] += row["sum"].get("errors") or 0
-        entry["split"][top.index(name) if name in top else 4] += n
-    days, day = [], ctx.start.date()
-    while day < ctx.end.date():
-        days.append({"date": day.isoformat(), "future": day > ctx.now.date(),
-                     **found.get(day.isoformat(), {"requests": 0, "errors": 0, "split": [0] * 5})})
-        day += timedelta(days=1)
-
+    chart = daily(ctx, [(r["dimensions"]["date"], r["dimensions"]["scriptName"], r["sum"].get("requests") or 0,
+                         r["sum"].get("errors") or 0) for r in data["workers"]])
     return {
         "headline": [value(total(workers, "requests"), suffix="requests")],
         "rows": [{"name": text(projects.get(n) or n), "detail": "Pages" if n in functions else "", "errors": w["errors"],
@@ -507,7 +538,7 @@ def build_workers(data, names, ctx):
                    meter("CPU time", total(workers, "cpuTimeUs") / 1000, 30e6, 0.02, 1e6, "ms", free=False)],
         "note": "Pages Functions report no CPU time, so theirs is left out." if functions else "",
         "alerts": alerts,
-        "chart": {"hours": hours, "days": days, "requests": total(workers, "requests"), "errors": total(workers, "errors")},
+        "chart": {**chart, "hours": hours},
     }
 
 
@@ -528,8 +559,8 @@ def without_hangups(rows):
 
 def build_objects(data, names, ctx):
     calls = by(without_hangups(data["calls"]), "namespaceId", "requests", "errors")
-    periodic = by(data["periodic"], "namespaceId", "duration", "rowsRead", "rowsWritten", "inboundWebsocketMsgCount")
-    stored = latest(data["stored"], "namespaceId", "storedBytes")
+    periodic = by(data.get("periodic", []), "namespaceId", "duration", "rowsRead", "rowsWritten", "inboundWebsocketMsgCount")
+    stored = latest(data.get("stored", []), "namespaceId", "storedBytes")
     # Hibernation events are incoming WebSocket messages, billed 20 to 1.
     messages = sum(r["sum"].get("requests") or 0 for r in data["calls"] if r["dimensions"].get("type") == "hibernation")
     requests = total(calls, "requests")
@@ -545,7 +576,7 @@ def build_objects(data, names, ctx):
         info, called = known.get(key, {}), calls.get(key, {"requests": 0, "errors": 0})
         rows.append({"name": text(info.get("class") or key), "detail": text(info.get("script") or ""),
                      "errors": called["errors"], "path": "workers/durable-objects",
-                     "values": [value(called["requests"]), value(stored.get(key, 0), "bytes")]})
+                     "values": [value(called["requests"])] + ([value(stored.get(key, 0), "bytes")] if "stored" in data else [])})
     return {
         "headline": [value(requests, suffix="requests")],
         "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])),
@@ -555,6 +586,7 @@ def build_objects(data, names, ctx):
                    meter("rows written", total(periodic, "rowsWritten"), 50e6, 1.00, 1e6, free=(100e3, "day")),
                    meter("stored", sum(stored.values()), 5 * GB, 0.20, GB, "bytes", level=True, free=(5 * GB, "total"))],
         "alerts": alerts,
+        "note": "" if "stored" in data else "With a login in the system keyring, only requests can be read here: not active time, rows or storage.",
     }
 
 
@@ -617,12 +649,13 @@ def build_r2(data, names, ctx):
     calls, rare_calls = split(data["calls"])
     held, rare_held = split(data["stored"])
     (reads, writes), (rare_reads, rare_writes) = r2_operations(calls), r2_operations(rare_calls)
+    unsorted = by(data["operations"], "bucketName", "requests") if "operations" in data else None  # reads or writes, not known which
     stored, rare_stored = (latest(x, "bucketName", "payloadSize", "metadataSize") for x in (held, rare_held))
     both = lambda a, b, key: a.get(key, 0) + b.get(key, 0)
-    buckets = {b.get("name") for b in names}.union(reads, writes, stored, rare_reads, rare_writes, rare_stored)
-    rows = [{"name": text(b), "path": "r2/overview",
-             "values": [value(both(reads, rare_reads, b), suffix="read"), value(both(writes, rare_writes, b), suffix="written"),
-                        value(both(stored, rare_stored, b), "bytes")]}
+    buckets = {b.get("name") for b in names}.union(reads, writes, stored, rare_reads, rare_writes, rare_stored, unsorted or {})
+    done = lambda b: [value(both(reads, rare_reads, b), suffix="read"), value(both(writes, rare_writes, b), suffix="written")] \
+        if unsorted is None else [value(unsorted.get(b, {"requests": 0})["requests"], suffix="operations")]
+    rows = [{"name": text(b), "path": "r2/overview", "values": done(b) + [value(both(stored, rare_stored, b), "bytes")]}
             for b in buckets if b]  # listing buckets has no bucket
 
     today, since = ctx.now.date(), ctx.r2_since
@@ -630,7 +663,8 @@ def build_r2(data, names, ctx):
     # Infrequent Access has no free amount, so its meters only show up once used.
     retrieved = sum(r["sum"].get("responseObjectSize") or 0 for r in rare_calls if r["dimensions"]["actionType"] == "GetObject")
     return {
-        "headline": [value(sum(reads.values()) + sum(rare_reads.values()), suffix="reads")],
+        "headline": [value(sum(reads.values()) + sum(rare_reads.values()), suffix="reads") if unsorted is None
+                     else value(total(unsorted, "requests"), suffix="operations")],
         "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])),
         "meters": [meter("reads (class B)", sum(reads.values()), 10e6, 0.36, 1e6, whole=True),
                    meter("writes (class A)", sum(writes.values()), 1e6, 4.50, 1e6, whole=True),
@@ -639,7 +673,9 @@ def build_r2(data, names, ctx):
                    meter("infrequent writes", sum(rare_writes.values()), 0, 9.00, 1e6, whole=True),
                    meter("infrequent retrieval", retrieved, 0, 0.01, GB, "bytes", whole=True),
                    meter("infrequent stored", sum(rare_stored.values()), 0, 0.01, GB, "bytes", level=True, whole=True)],
-        "note": "Infrequent Access bills at least 30 days per object; early deletes aren't counted here." if sum(rare_stored.values()) else "",
+        "note": "With a login in the system keyring, reads can't be told from writes, so operations aren't priced, "
+                "and all storage is priced as Standard." if unsorted is not None else
+                "Infrequent Access bills at least 30 days per object; early deletes aren't counted here." if sum(rare_stored.values()) else "",
     }
 
 
@@ -654,11 +690,12 @@ def build_kv(data, names, ctx):
     actions = by(data["usage"], "actionType", "requests")
     each = {kind: by([r for r in data["usage"] if (r["dimensions"]["actionType"] == "read") == (kind == "read")], "namespaceId", "requests")
             for kind in ("read", "other")}
-    stored = latest(data["stored"], "namespaceId", "byteCount")
+    stored = latest(data.get("stored", []), "namespaceId", "byteCount")
     known = {x.get("id"): x for x in names}
     count = lambda kind, key: each[kind].get(key, {"requests": 0})["requests"]
     rows = [{"name": text(known.get(key, {}).get("title") or key), "path": "workers/kv/namespaces",
-             "values": [value(count("read", key), suffix="read"), value(count("other", key), suffix="other"), value(stored.get(key, 0), "bytes")]}
+             "values": [value(count("read", key), suffix="read"), value(count("other", key), suffix="other")]
+             + ([value(stored.get(key, 0), "bytes")] if "stored" in data else [])}
             for key in set(known).union(each["read"], each["other"], stored)]
     used = lambda action: actions.get(action, {"requests": 0})["requests"]
     return {
@@ -669,6 +706,7 @@ def build_kv(data, names, ctx):
                    meter("deletes", used("delete"), 1e6, 5.00, 1e6, free=(1e3, "day")),
                    meter("lists", used("list"), 1e6, 5.00, 1e6, free=(1e3, "day")),
                    meter("stored", sum(stored.values()), GB, 0.50, GB, "bytes", level=True, free=(GB, "total"))],
+        "note": "" if "stored" in data else "Cloudflare didn't answer for storage, so it's left out.",
     }
 
 
@@ -742,20 +780,23 @@ def build_builds(data, names, ctx):
 
 DOMAINS_QUERY = """query ($d: Date!, $zones: [string!]) { viewer { zones(filter: {zoneTag_in: $zones}) {
     zoneTag days: httpRequests1dGroups(limit: 40, filter: {date_geq: $d}) {
-      sum { requests cachedRequests bytes responseStatusMap { edgeResponseStatus requests } } } } } }"""
+      dimensions { date } sum { requests cachedRequests bytes responseStatusMap { edgeResponseStatus requests } } } } } }"""
 
 
 def build_domains(data, names, ctx):
-    traffic, rows = {z["zoneTag"]: z["days"] for z in data}, []
+    traffic, rows, entries = {z["zoneTag"]: z["days"] for z in data}, [], []
+    share = not data or any("cachedRequests" in d["sum"] for z in data for d in z["days"])
+    failures = lambda d: sum(s["requests"] for s in d.get("responseStatusMap") or [] if s["edgeResponseStatus"] >= 500)
     for zone in names:
         days = [d["sum"] for d in traffic.get(zone.get("id"), [])]
         requests, cached, sent = (sum(d.get(k) or 0 for d in days) for k in ("requests", "cachedRequests", "bytes"))
-        failed = sum(s["requests"] for d in days for s in d.get("responseStatusMap") or [] if s["edgeResponseStatus"] >= 500)
-        rows.append({"name": text(zone.get("name")), "errors": failed, "path": text(zone.get("name")),
-                     "values": [value(requests), value(100 * cached / requests if requests else 0, "percent", "cached"),
-                                value(sent, "bytes")]})
+        entries += [(d["dimensions"]["date"], zone["id"], d["sum"].get("requests") or 0, failures(d["sum"]))
+                    for d in traffic.get(zone.get("id"), [])]
+        rows.append({"name": text(zone.get("name")), "errors": sum(map(failures, days)), "path": text(zone.get("name")),
+                     "values": [value(requests)] + ([value(100 * cached / requests if requests else 0, "percent", "cached")] if share else [])
+                     + [value(sent, "bytes")]})
     return {"headline": [value(sum(r["values"][0]["n"] for r in rows), suffix="requests")],
-            "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])), "meters": [],
+            "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])), "meters": [], "chart": daily(ctx, entries),
             "note": "Only the first %d domains are counted." % len(names) if len(names) >= ZONES[1] * ZONES[2] else ""}
 
 
@@ -778,6 +819,105 @@ PRODUCTS = [
 ]
 # Products whose Free limits are per day, so Free accounts need today's usage too.
 DAILY = {"workers", "d1", "kv", "objects", "queues"}
+# Whose requests the panel leads with and charts: the first of these in use.
+TRAFFIC = ("workers", "domains")
+
+
+# ---- The same data by way of `cf sql query`, for logins only cf can read. It has
+# no Builds, and nothing to price Containers by; R2 and Durable Objects lack parts.
+
+SQL_REACH = timedelta(days=32) - timedelta(hours=1)  # how far back it can look, with some room
+SQL_MISSING = {"containers", "builds"}
+# Left out if it fails: on 2026-12-22 every query of KV storage got a 503.
+SQL_OPTIONAL = {("kv", "stored")}
+FAILED = "countIf(%s NOT IN ('success', " + ", ".join("'%s'" % s for s in sorted(HANGUPS)) + "))"
+DATE = "toStartOfDay(timestamp)"
+# product -> part of its data: (dataset, dimensions, sums), named as GraphQL has them.
+# states.* datasets hold levels, so theirs are maximums. Counts are already
+# weighted for sampling.
+SQL = {
+    "workers": {
+        "workers": ("events.workersInvocations", {"date": DATE, "scriptName": "scriptName"},
+                    {"requests": "COUNT(*)", "errors": FAILED % "status", "cpuTimeUs": "SUM(cpuTimeUs)"}),
+        "hours": ("events.workersInvocations", {"datetimeHour": "toStartOfHour(timestamp)"},
+                  {"requests": "COUNT(*)", "errors": FAILED % "status"})},
+    "r2": {
+        "operations": ("events.r2CombinedOperations", {"bucketName": "bucketName"}, {"requests": "COUNT(*)"}),
+        "stored": ("states.r2CombinedStorage", {"date": "toStartOfDay(usageReportTimestamp)", "bucketName": "bucketName"},
+                   {"payloadSize": "MAX(payloadSizeBytes)", "metadataSize": "MAX(metadataSizeBytes)"})},
+    "d1": {
+        # Not d1Queries, which also counts work that isn't billed.
+        "usage": ("events.d1BackendRequest", {"date": DATE, "databaseId": "databaseId"},
+                  {"rowsRead": "SUM(rowsRead)", "rowsWritten": "SUM(rowsWritten)"}),
+        "stored": ("states.d1Storage", {"date": DATE, "databaseId": "databaseId"}, {"databaseSizeBytes": "MAX(databaseSizeBytes)"})},
+    "kv": {
+        "usage": ("events.kvRequests", {"date": DATE, "namespaceId": "namespaceId", "actionType": "actionType"}, {"requests": "COUNT(*)"}),
+        "stored": ("states.kvStorage", {"date": DATE, "namespaceId": "namespaceId"}, {"byteCount": "MAX(storedBytes)"})},
+    "objects": {
+        "calls": ("events.durableObjectsInvocations", {"date": DATE, "namespaceId": "namespaceId", "type": "invocationType", "status": "status"},
+                  {"requests": "COUNT(*)", "errors": FAILED % "status"}),
+        "recent": ("events.durableObjectsInvocations", {"status": "status"}, {"requests": "COUNT(*)", "errors": FAILED % "status"})},
+    "queues": {
+        "usage": ("events.queuesMessages", {"date": DATE, "queueId": "queueId"}, {"billableOperations": "SUM(numBillableOperations)"})},
+    "ai": {
+        "usage": ("events.aiInference", {"date": DATE, "modelId": "modelId"}, {"totalNeurons": "SUM(neurons)"})},
+    "domains": {  # what visitors asked for, not what Workers fetched on the way
+        "traffic": ("events.httpRequests", {"date": DATE, "zoneTag": "zoneTag"},
+                    {"requests": "COUNT(*)", "bytes": "SUM(edgeResponseBytes)", "errors": "countIf(edgeResponseStatus >= 500)"})},
+}
+
+
+def sql_text(part, account, since, more=""):
+    dataset, dimensions, sums = part
+    named = lambda parts: ", ".join("%s AS %s" % (how, name) if how != name else name for name, how in parts.items())
+    return "SELECT %s, %s FROM %s WHERE accountTag = '%s' AND %s >= '%s'%s GROUP BY %s LIMIT %d" % (
+        named(dimensions), named(sums), dataset, account, "usageReportTimestamp" if "r2CombinedStorage" in dataset else "timestamp",
+        since, more, ", ".join(dimensions), ROWS)
+
+
+def sql_rows(part, *args):
+    """One query's rows, in the shape GraphQL would give them."""
+    try:
+        found = cf("sql", "query", sql_text(part, *args))
+    except Failure as e:
+        if "busy" not in e.message:
+            raise
+        found = cf("sql", "query", sql_text(part, *args))
+    if not isinstance(found, dict) or not isinstance(found.get("data"), list):
+        raise Failure("error", "cf sql answered in a form this doesn't understand")
+    dataset, dimensions, sums = part
+    rows = []
+    for row in found["data"][:ROWS]:
+        where = {name: row[name] for name in dimensions}
+        if "date" in where:
+            where["date"] = str(where["date"])[:10]
+        if "datetimeHour" in where:
+            where["datetimeHour"] = str(where["datetimeHour"])[:19].replace(" ", "T") + "Z"
+        rows.append({"dimensions": where, "max" if dataset.startswith("states.") else "sum": {name: float(row[name] or 0) for name in sums}})
+    return rows
+
+
+def from_sql(key, parts):
+    """A product's data as its builder expects it. parts: name -> rows."""
+    if key == "workers":  # Pages Functions are in with the Workers
+        pages = lambda r: str(r["dimensions"]["scriptName"]).startswith("pages-worker--")
+        return {"workers": [r for r in parts["workers"] if not pages(r)], "pages": [r for r in parts["workers"] if pages(r)],
+                "hours": parts["hours"], "pageHours": []}
+    if key == "r2":
+        return {"calls": [], **parts}
+    if key == "domains":
+        zones = {}
+        for r in parts["traffic"]:
+            sums = r["sum"]
+            zones.setdefault(r["dimensions"]["zoneTag"], []).append({"dimensions": r["dimensions"], "sum": {
+                "requests": sums["requests"], "bytes": sums["bytes"], "responseStatusMap": [{"edgeResponseStatus": 500, "requests": sums["errors"]}]}})
+        return [{"zoneTag": zone, "days": days} for zone, days in zones.items()]
+    return parts
+
+
+def only_on(data, day):
+    """Just one day's rows, for Free's daily limits."""
+    return {part: [r for r in rows if r["dimensions"].get("date") == day] for part, rows in data.items()}
 
 
 # ---- Putting the report together.
@@ -806,9 +946,17 @@ def find_plan(subscriptions, policies):
     return "free"
 
 
-def monthly_fees(subscriptions):
-    return sum(s["price"] for s in subscriptions or [] if isinstance(s.get("price"), (int, float))
-               and s.get("frequency") == "monthly" and s.get("currency", "USD") == "USD" and s.get("state") == "Paid")
+def plan_fees(subscriptions):
+    """What the account pays for plans, domain plans included: [{name, count, price, every}], dearest first."""
+    found = {}
+    for s in subscriptions or []:
+        price, every = s.get("price"), {"monthly": "month", "yearly": "year"}.get(s.get("frequency"))
+        if isinstance(price, (int, float)) and price > 0 and every and s.get("currency", "USD") == "USD" and s.get("state") == "Paid":
+            name = text(rate_plan(s).get("public_name") or rate_plan(s).get("id") or "a plan")
+            fee = found.setdefault((name, every), {"name": name, "count": 0, "price": 0, "every": every})
+            fee["count"] += 1
+            fee["price"] += price
+    return sorted(found.values(), key=lambda f: (f["every"], -f["price"]))
 
 
 def period(subscriptions, policies, now):
@@ -824,9 +972,14 @@ def period(subscriptions, policies, now):
     return start, start + timedelta(days=calendar.monthrange(now.year, now.month)[1]), False
 
 
-def section(key, title, built, ctx, today=None):
-    """Finish one product: shares, estimates, alerts; None if there's nothing of it.
-    today: the same product built from today's usage alone, for Free's daily limits."""
+def section(key, title, built, ctx, today=None, balance=0):
+    """Finish one product: shares, estimates, alerts; None if it has no usage or spend.
+    today: the same product built from today's usage alone, for Free's daily limits.
+    balance: what Cloudflare says was spent on it, if it does."""
+    # From the whole period, as on Free the meters below may only cover today.
+    if not (balance > 0 or any(v["n"] > 0 for v in built["headline"])
+            or any(m["used"] > 0 or (m["over"] or 0) > 0 for m in built["meters"])):
+        return None
     meters, estimate, projected, alerts = [], 0.0, 0.0, list(built.get("alerts", []))
     so_far = {m["name"]: m["used"] for m in today["meters"]} if today else {}
     for m in built["meters"]:
@@ -857,48 +1010,50 @@ def section(key, title, built, ctx, today=None):
         if used > 0:
             meters.append({"name": m["name"], "used": used, "included": included or None, "unit": m["unit"], "today": daily,
                            "share": share, "projectedShare": ahead / included if included else None, "cost": spent})
-    if not built["rows"] and not meters:
-        return None
     rows = [{"detail": "", "errors": 0, **r, "path": r["path"] if len(r["path"]) <= 200 else ""} for r in built["rows"]]
-    return {"key": key, "title": title, "error": "", "headline": built["headline"], "rows": rows[:SHOWN],
+    return {"key": key, "title": title, "error": "", "denied": False, "headline": built["headline"], "rows": rows[:SHOWN],
             "more": max(0, len(rows) - SHOWN), "errors": sum(r["errors"] for r in rows),
             "meters": sorted(meters, key=lambda m: -(m["projectedShare"] or 0)), "note": built.get("note", ""),
             "alerts": alerts, "estimate": estimate, "projected": projected}
 
 
-def build(account, results, policies, now, subscriptions=None, plan="auto", accounts=()):
-    """results: per product key, (data, names, today's data or None) or the Failure that stopped it."""
+def build(account, results, policies, now, subscriptions=None, plan="auto", accounts=(), keyring=False):
+    """results: per product key, (data, names, today's data or None) or the Failure that stopped it.
+    keyring: they came by way of cf sql, which has no results for SQL_MISSING."""
     start, end, exact = period(subscriptions, policies, now)
     plan = find_plan(subscriptions, policies) if plan == "auto" else plan
     since = [when(s.get("created_date")) for s in subscriptions or [] if rate_plan(s).get("id") == "r2_paid"]
     ctx = Context(now, start, end, plan, since[0].date() if since and since[0] else None)
-    empty = {"workers": [], "hours": [], "pages": [], "pageHours": []}
-    sections, chart = [], build_workers(empty, [], ctx)["chart"]
+    sections, charts, plans = [], {}, plan_fees(subscriptions)
     spend, measured = {}, []
-    projected, truncated = 0.0, False
+    projected, truncated = 0.0, keyring and now - start > SQL_REACH
     for key, title, _, builder, _, policy_id in PRODUCTS:
+        if key not in results:
+            continue
         result = results[key]
+        own = [p for p in policies if policy_id is not None and p.get("product_id") == policy_id
+               and (p.get("current_state") or {}).get("balance_cents") is not None]
         try:
             if isinstance(result, Failure):
                 raise result
             data, names, today = result
             built = builder(data, names, ctx)
-            done = section(key, title, built, ctx, builder(today, [], ctx) if today else None)
-            chart = built.get("chart", chart)
+            done = section(key, title, built, ctx, builder(today, [], ctx) if today else None,
+                           max([p["current_state"]["balance_cents"] for p in own], default=0))
+            if built.get("chart", {}).get("requests"):
+                charts[key] = built["chart"]
             if isinstance(data, dict):
                 truncated = truncated or any(len(rows) >= ROWS for rows in data.values())
         except Exception as e:  # one product's trouble stays in its own section
             message = e.message if isinstance(e, Failure) else "Unexpected Cloudflare response (%s)" % type(e).__name__
-            done = {"key": key, "title": title, "error": message[:200] or "Couldn't read this", "headline": [], "rows": [],
+            done = {"key": key, "title": title, "error": message[:200] or "Couldn't read this",
+                    "denied": isinstance(e, Denied), "headline": [], "rows": [],
                     "more": 0, "errors": 0, "meters": [], "note": "", "alerts": [], "estimate": 0.0, "projected": 0.0}
         if done is None:
             continue
         spent = done["estimate"]
-        for policy in policies:
-            balance = (policy.get("current_state") or {}).get("balance_cents")
-            if policy_id is None or policy.get("product_id") != policy_id or balance is None:
-                continue
-            spent = balance / 100  # Cloudflare's own balance beats an estimate
+        for policy in own:
+            spent = policy["current_state"]["balance_cents"] / 100  # Cloudflare's own balance beats an estimate
             if title not in measured:
                 measured.append(title)
             limit = (policy.get("threshold_cents") or 0) / 100
@@ -910,11 +1065,14 @@ def build(account, results, policies, now, subscriptions=None, plan="auto", acco
         del done["estimate"]
         sections.append(done)
 
+    traffic = next((key for key in TRAFFIC if key in charts), "")
+    chart = charts.get(traffic) or {"hours": [], "days": [], "requests": 0, "errors": 0}
     limits = [{"name": s["title"] + " " + m["name"], "share": m["share"], "today": m["today"]}
               for s in sections for m in s["meters"] if m["share"] is not None]
     return {
         "status": "ok", "account": account, "accounts": list(accounts), "plan": plan,
-        "priced": plan in ("free", "paid"), "fees": monthly_fees(subscriptions),
+        "priced": plan in ("free", "paid"), "traffic": traffic, "keyring": keyring,
+        "fees": sum(p["price"] for p in plans if p["every"] == "month"), "plans": plans,
         "closest": max(limits, key=lambda x: x["share"], default=None), "updated": now.astimezone().strftime("%H:%M"),
         "period": {"start": start.date().isoformat(), "end": end.date().isoformat(), "exact": exact or plan == "free",
                    "daysLeft": (end.date() - now.date()).days},
@@ -979,6 +1137,7 @@ def collect(options, seen):
     if not who.get("authenticated") or who.get("tokenValid") is False:
         raise Failure("signed-out")
     Login.source = str(who.get("authSource") or "")
+    keyring = in_keyring(Login.source)
     accounts = who.get("accounts") or []
     if not accounts:  # an API token; it may not be allowed to list them either
         try:
@@ -998,11 +1157,12 @@ def collect(options, seen):
     with ThreadPoolExecutor(3) as cli, ThreadPoolExecutor(len(PRODUCTS)) as web:
         policies = cli.submit(listing, "billing", "spend-policies", "list")
         subscriptions = cli.submit(listing, "accounts", "subscriptions", "get")
-        lists = {}
-        for key, _, _, _, source, _ in PRODUCTS:
-            if source:
-                args = tuple(account if a == "ACCOUNT" else a for a in source[0])
-                lists[key] = cli.submit(named, cache, account, key, (args, *source[1:]), now)
+
+        def names_of(key, source):
+            args = tuple(account if a == "ACCOUNT" else a for a in source[0])
+            return cli.submit(named, cache, account, key, (args, *source[1:]), now)
+
+        zones = names_of("domains", ZONES)  # needed for its query, so not left for later
         policies, subscriptions = readable(policies) or [], readable(subscriptions)
         plan = find_plan(subscriptions, policies) if options.plan == "auto" else options.plan
         start, _, _ = period(subscriptions, policies, now)
@@ -1011,19 +1171,44 @@ def collect(options, seen):
                   "day": stamp(hour - timedelta(hours=23)), "recent": stamp(hour - timedelta(hours=1))}
         midnight = {**common, "d": now.date().isoformat(), "t": stamp(hour.replace(hour=0))}
 
-        def fetch(key, query):
-            names = lists[key].result() if key in lists else []
+        def ask_sql(key):
+            since = {"hours": common["day"], "recent": common["recent"]}
+            whole = stamp(max(start, now - SQL_REACH))
+            jobs = {part: cli.submit(sql_rows, how, account, since.get(part, whole), " AND requestSource = 'eyeball'" if key == "domains" else "")
+                    for part, how in SQL[key].items()}
+            parts = {}
+            for part, job in jobs.items():
+                try:
+                    parts[part] = job.result()
+                except Failure as e:
+                    if e.status != "error" or (key, part) not in SQL_OPTIONAL:
+                        raise
+            return from_sql(key, parts)
+
+        def fetch(key, query, source):
             try:
+                if keyring and key == "domains":
+                    return ask_sql(key), zones.result(), None
                 if key == "domains":
+                    names = zones.result()
                     return fetch_zones(query, names, common["d"]), names, None
-                today = fetch_account(query, midnight) if plan == "free" and key in DAILY else None
-                return fetch_account(query, common), names, today
+                if keyring:
+                    data = ask_sql(key)
+                    today = only_on(data, now.date().isoformat()) if plan == "free" and key in DAILY else None
+                else:
+                    today = fetch_account(query, midnight) if plan == "free" and key in DAILY else None
+                    data = fetch_account(query, common)
+                # Only for products in use: each list starts a slow cf process. Workers'
+                # own names are in their usage, so that list is for Pages alone.
+                wanted = source and any(data["pages"] if key == "workers" else data.values())
+                return data, names_of(key, source).result() if wanted else [], today
             except Failure as e:
                 return e
             except Exception as e:  # an odd answer about one product isn't about the others
                 return Failure("error", "Unexpected Cloudflare response (%s)" % type(e).__name__)
 
-        jobs = {key: web.submit(fetch, key, query) for key, _, query, _, _, _ in PRODUCTS}
+        jobs = {key: web.submit(fetch, key, query, source) for key, _, query, _, source, _ in PRODUCTS
+                if not (keyring and key in SQL_MISSING)}
         results = {key: job.result() for key, job in jobs.items()}
     failures = [r for r in results.values() if isinstance(r, Failure)]
     for failure in failures:
@@ -1033,7 +1218,7 @@ def collect(options, seen):
     # Mostly down is a connection problem, not ten separate ones.
     if isinstance(results["workers"], Failure) and len(failures) > len(results) / 2:
         raise results["workers"]
-    return build(account, results, policies, now, subscriptions, plan, seen)
+    return build(account, results, policies, now, subscriptions, plan, seen, keyring)
 
 
 def parse_options(args):

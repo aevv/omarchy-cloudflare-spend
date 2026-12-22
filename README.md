@@ -10,7 +10,9 @@ This is an independent plugin. It isn't affiliated with or endorsed by Cloudflar
 
 - Spend so far this period and a projection to the end of it. On Workers Free, how close you are to a daily limit instead. On contracts, usage only, as those prices aren't public.
 - Usage against the included amounts for Workers and Pages Functions, R2, D1, KV, Durable Objects, Queues, Workers AI, Containers and Builds, plus traffic for your domains.
-- Requests per day, and errors this period.
+- Requests per day and errors this period: for your Workers, or for your domains if you don't use Workers.
+- What your plans cost, including paid plans for domains.
+- Only what you use: a product without usage, stored data or spend this period is left out.
 - The amount in the bar turns red (on a vertical bar, the icon) when a product passes 80% of an allowance or spend alert, or when many requests are failing.
 
 ## Requirements
@@ -18,7 +20,7 @@ This is an independent plugin. It isn't affiliated with or endorsed by Cloudflar
 - Omarchy with plugin support
 - Python 3 at `/usr/bin/python3`. No Python packages are needed.
 - Cloudflare's [`cf` CLI](https://developers.cloudflare.com/), on the PATH of your login shell. Check with `bash -lc 'command -v cf'`.
-- A Cloudflare login. The panel's **Sign in** button runs `cf auth login` in a terminal. Logins kept in the system keyring don't work; use a `cf` login file or set `CLOUDFLARE_API_TOKEN`.
+- A Cloudflare login. The panel's **Sign in** button runs `cf auth login` in a terminal. See [Logins](#logins) for what each kind can show.
 
 ## Install
 
@@ -51,21 +53,30 @@ Your `cf` login is not touched.
 
 Middle-click the widget to refresh. In the panel, the arrow keys move between products and open them, and `a` switches account.
 
+## Logins
+
+`cf` decides how your login is stored, and this plugin doesn't change that.
+
+- **In the system keyring**, `cf`'s default where one is available: the plugin never sees your token. Every query goes through `cf sql query`, which can't read Builds or Containers, R2 reads and writes separately, Durable Objects active time, rows and storage, or how much domain traffic was cached. The panel points out the main gaps.
+- **In `cf`'s own login file, or as `CLOUDFLARE_API_TOKEN`**: everything listed above. The plugin reads the token to query Cloudflare's GraphQL Analytics API, which `cf` has no command for.
+
 ## How the figures work
 
 Where your account has spend policies for Workers and Durable Objects, their spend is Cloudflare's own running balance. Everything else is an estimate: usage times list price, past the included amount. Projections assume the rest of the period goes like the part so far. Prices are written into the plugin and were checked on 2026-12-22, so they can fall behind.
 
 Not counted: products not listed above, container network egress, Durable Objects key-value storage, per-item fees such as extra databases, taxes and discounts. Plan fees are shown separately. The invoice is what counts.
 
+If your login isn't allowed to read a product, its section says "no permission" and the rest still works. If it can't read the account's subscriptions, no prices are shown unless you set the plan yourself.
+
 KV, Queues, Workers AI, Pages Functions and R2 Infrequent Access have been tested with invented data only, as have accounts with several logins. Reports from people who use them are welcome.
 
 ## Network, files and privacy
 
-- Usage queries go to `https://api.cloudflare.com/client/v4/graphql` with your `cf` token. Redirects are refused, so the token goes nowhere else.
+- With a login file or API token, usage queries go to `https://api.cloudflare.com/client/v4/graphql` with your `cf` token. With a login in the system keyring they go through `cf`. Redirects are refused, so the token goes nowhere else.
 - Everything else is asked through `cf`, which makes its own requests: login status, accounts, subscriptions, spend policies, and lists of your resources and zones. All of it is read-only, though `cf` may renew its login.
 - Clicking a row opens `https://dash.cloudflare.com/` in your browser.
-- By default it refreshes every five minutes, or every 30 seconds while signed out. Resource names are reused for an hour.
-- It reads `cf`'s login file in `~/.config/cloudflare/config` (or under `$XDG_CONFIG_HOME`), the current theme's `colors.toml`, and the two files listed under Remove, which are the only ones it writes itself.
+- By default it refreshes every five minutes, or every 30 seconds while signed out. Resource names are asked for only for products in use, and reused for an hour.
+- It reads `cf`'s login file in `~/.config/cloudflare/config` (or under `$XDG_CONFIG_HOME`) unless the login is in the system keyring, the current theme's `colors.toml`, and the two files listed under Remove, which are the only ones it writes itself.
 
 See [the security review](SECURITY-REVIEW.md) for more.
 

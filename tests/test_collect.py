@@ -92,7 +92,7 @@ class Tests(unittest.TestCase):
         self.assertAlmostEqual(c.cost(c.meter("s", 0, 10e9, 0.0185, 1e9, whole=True), 1000e9), 18.315)
 
     def test_period(self):
-        r = build([policy("workers", 0)])
+        r = build([policy("workers", 0)], workers={"workers": [worker("2026-12-09", "x", 5)]})
         self.assertEqual((r["period"]["start"], r["period"]["end"], r["period"]["exact"]), ("2026-12-08", "2027-01-08", True))
         self.assertEqual((len(r["days"]), sum(d["future"] for d in r["days"])), (31, 20))
         r = build()
@@ -154,12 +154,35 @@ class Tests(unittest.TestCase):
         for name in ("CPU time", "memory GiB-h", "disk GB-h"):
             self.assertAlmostEqual(meter(r, "containers", name)["share"], 1)
         self.assertAlmostEqual(r["spend"]["total"], 0)
-        # An app that never ran is still listed, with nothing used.
-        r = build(names={"containers": [{"id": "a", "name": "app"}]})
-        self.assertEqual((section(r, "containers")["rows"][0]["name"], section(r, "containers")["meters"]), ("app", []))
+
+    def test_only_products_with_usage_or_spend_are_shown(self):
+        names = {"containers": [{"id": "a", "name": "app"}], "d1": [{"uuid": "d", "name": "idle"}], "domains": [{"id": "z", "name": "a.net"}],
+                 "kv": [{"id": "n", "title": "cache"}], "objects": [{"id": "o", "class": "Room"}]}
+        self.assertEqual(build(names=names, domains=[{"zoneTag": "z", "days": []}])["sections"], [])
+        # On Free the meters cover today only, but usage earlier in the period counts.
+        written = {"usage": [row({"namespaceId": "n", "actionType": "write"}, requests=3)]}
+        r = build(names=names, kv=written, subscriptions=[], today={"kv": {}})
+        self.assertEqual([(s["key"], s["meters"]) for s in r["sections"]], [("kv", [])])
+        # Stored data is usage, and so is spend Cloudflare reports by itself.
+        held = [{"dimensions": {"date": "2026-12-10", "databaseId": "d"}, "max": {"databaseSizeBytes": 5}}]
+        self.assertEqual([s["key"] for s in build(d1={"stored": held})["sections"]], ["d1"])
+        r = build([policy("durable_objects", 40), policy("workers", 0)], names=names)
+        self.assertEqual([(s["key"], s["spend"]) for s in r["sections"]], [("objects", 0.4)])
+        self.assertEqual(r["spend"]["measured"], ["Durable Objects"])
+
+    def test_traffic_comes_from_workers_or_else_domains(self):
+        site = {"names": {"domains": [{"id": "z", "name": "a.net"}]}, "domains": [{"zoneTag": "z", "days": [
+            {"dimensions": {"date": "2026-12-03"}, "sum": {"requests": 9, "responseStatusMap": [{"edgeResponseStatus": 500, "requests": 2}]}}]}]}
+        r = build(**site)
+        self.assertEqual((r["traffic"], r["requests"], r["errors"], r["hours"], len(r["days"])), ("domains", 9, 2, [], 31))
+        self.assertEqual((r["days"][2]["split"], r["days"][3]["requests"]), ([9, 0, 0, 0, 0], 0))
+        r = build(workers={"workers": [worker("2026-12-09", "x", 5)]}, **site)
+        self.assertEqual((r["traffic"], r["requests"], len(r["hours"])), ("workers", 5, 24))
+        r = build()
+        self.assertEqual((r["traffic"], r["requests"], r["days"]), ("", 0, []))
 
     def test_domains_show_only_yours(self):
-        day = {"sum": {"requests": 10, "cachedRequests": 4, "bytes": 9, "responseStatusMap": [
+        day = {"dimensions": {"date": "2026-12-09"}, "sum": {"requests": 10, "cachedRequests": 4, "bytes": 9, "responseStatusMap": [
             {"edgeResponseStatus": 200, "requests": 7}, {"edgeResponseStatus": 404, "requests": 1}, {"edgeResponseStatus": 525, "requests": 2}]}}
         data = [{"zoneTag": "mine", "days": [day, day]}, {"zoneTag": "theirs", "days": [day]}]
         s = section(build(domains=data, names={"domains": [{"id": "mine", "name": "a.net"}]}), "domains")
@@ -189,6 +212,16 @@ class Tests(unittest.TestCase):
         self.assertIn("KeyError", section(r, "r2")["error"])
         self.assertEqual((section(r, "workers")["error"], r["spend"]["partial"]), ("", True))
 
+    def test_no_permission_is_told_apart(self):
+        r = build(workers={"workers": [worker("2026-12-09", "x", 5)]}, d1=c.Denied(), kv=c.Failure("error", "gone"))
+        self.assertEqual([section(r, k)["denied"] for k in ("workers", "d1", "kv")], [False, True, False])
+        self.assertIn("permission", section(r, "d1")["error"])
+
+    def test_names_that_may_not_be_read(self):
+        with mock.patch.object(c, "listing", side_effect=c.Denied()):
+            self.assertEqual(c.named({}, "a", "r2", (("x",), 0, 1), NOW), [])
+            self.assertRaises(c.Denied, c.named, {}, "a", "domains", (("x",), 0, 1), NOW)
+
     def test_finds_the_plan(self):
         contract = {"rate_plan": {"id": "x", "is_contract": True}, "state": "Paid"}
         for subscriptions, policies, plan in (
@@ -200,6 +233,93 @@ class Tests(unittest.TestCase):
     def test_fees_and_dates_from_subscriptions(self):
         r = build(subscriptions=[subscription("workers_paid", price=5, **DATES), subscription("pro", price=240, frequency="yearly")])
         self.assertEqual((r["fees"], r["period"]["start"], r["period"]["end"], r["period"]["exact"]), (5, "2026-12-05", "2027-01-05", True))
+
+        def pro(name, price, **more):
+            return {"rate_plan": {"id": "pro", "public_name": name, "scope": "zone"}, "state": "Paid", "frequency": "monthly", "price": price, **more}
+        r = build(subscriptions=[pro("Pro Plan", 25), pro("Pro Plan", 25), pro("Big\u202e", 60, frequency="yearly"), pro("Off", 9, state="Cancelled"), pro("Free", 0)])
+        self.assertEqual((r["plan"], r["fees"]), ("free", 50))
+        self.assertEqual(r["plans"], [{"name": "Pro Plan", "count": 2, "price": 50, "every": "month"}, {"name": "Big ", "count": 1, "price": 60, "every": "year"}])
+
+    def test_names_are_fetched_only_for_products_in_use(self):
+        asked = []
+        def cf(*args):
+            asked.append(args)
+            return {"authenticated": True, "accounts": [{"id": "a" * 32, "name": "A"}]} if args[1] == "whoami" else []
+        def graphql(query, variables):
+            if query == c.DOMAINS_QUERY:
+                return {"zones": []}
+            data = next(EMPTY[key] for key, _, q, *_ in c.PRODUCTS if q == query)
+            return {"accounts": [{**data, "usage": [row({"queueId": "q"}, billableOperations=3)]} if query == c.QUEUES_QUERY else data]}
+        login = {k: getattr(c.Login, k) for k in ("profile", "account", "source", "executable")}
+        self.addCleanup(lambda: [setattr(c.Login, k, v) for k, v in login.items()])
+        with mock.patch.multiple(c, cf=cf, graphql=graphql, cloudflare_cli=lambda p: "cf", load_cache=dict, save_cache=lambda x: None):
+            r = c.collect(c.parse_options([]), [])
+        self.assertEqual([s["key"] for s in r["sections"]], ["queues"])
+        self.assertEqual({a[0] for a in asked}, {"auth", "billing", "accounts", "zones", "queues"})
+
+    def through_sql(self, answers, plan="auto"):
+        """A whole report for a login in the keyring. answers: dataset -> rows, or a Failure. Touching the token fails."""
+        asked = []
+        def cf(*args):
+            asked.append(args)
+            if args[1] == "whoami":
+                return {"authenticated": True, "accounts": [{"id": "a" * 32, "name": "A"}],
+                        "authSource": "Encrypted file (/h/default.enc) with key in Linux secret-tool (service=cloudflare, account=default)"}
+            if args[:2] == ("zones", "list"):
+                return [{"id": "f" * 32, "name": "a.net"}]
+            if args[0] == "sql":
+                found = next((rows for name, rows in answers.items() if " %s " % name in args[2]), [])
+                if isinstance(found, c.Failure):
+                    raise found
+                return {"data": found, "rows": len(found), "statistics": {}}
+            return PAID if args[1] == "subscriptions" else []
+        login = {k: getattr(c.Login, k) for k in ("profile", "account", "source", "executable")}
+        self.addCleanup(lambda: [setattr(c.Login, k, v) for k, v in login.items()])
+        never = mock.Mock(side_effect=AssertionError("the token is not ours to use"))
+        with mock.patch.multiple(c, cf=cf, graphql=never, token=never, cloudflare_cli=lambda p: "cf", load_cache=dict, save_cache=lambda x: None):
+            r = c.collect(c.parse_options(["--plan=" + plan]), [])
+        never.assert_not_called()
+        return r, asked
+
+    def test_a_login_in_the_keyring_goes_through_cf(self):
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d 00:00:00")
+        answers = {
+            "events.workersInvocations": [{"date": day, "datetimeHour": day, "scriptName": n, "requests": q, "errors": 1, "cpuTimeUs": 2000}
+                                          for n, q in (("api", 7), ("pages-worker--1", 3))],
+            "events.r2CombinedOperations": [{"bucketName": "b", "requests": 5e6}, {"bucketName": "", "requests": 1}],
+            "states.r2CombinedStorage": [{"date": day, "bucketName": "b", "payloadSize": 109e9, "metadataSize": 1e9}],
+            "events.d1BackendRequest": [{"date": day, "databaseId": "d", "rowsRead": 4, "rowsWritten": None}],
+            "events.durableObjectsInvocations": [{"date": day, "namespaceId": "n", "type": "http", "status": "success", "requests": 9, "errors": 0}],
+            "events.httpRequests": [{"date": day, "zoneTag": "f" * 32, "requests": 8, "bytes": 90, "errors": 2}, {"date": day, "zoneTag": "e" * 32, "requests": 1, "bytes": 1, "errors": 0}],
+            "states.kvStorage": c.Failure("error", "Cloudflare is busy.")}
+        r, asked = self.through_sql(answers)
+        self.assertEqual([(s["key"], s["error"]) for s in r["sections"]], [(k, "") for k in ("workers", "r2", "d1", "objects", "domains")])
+        self.assertEqual((r["keyring"], r["traffic"], r["requests"], r["errors"]), (True, "workers", 10, 2))
+        self.assertEqual([(x["name"], x["detail"]) for x in section(r, "workers")["rows"]], [("api", ""), ("pages-worker--1", "Pages")])
+        self.assertAlmostEqual(section(r, "r2")["spend"], 1.5)  # storage only: 5M operations of unknown kind have no price
+        self.assertEqual([[v["suffix"] or v["unit"] for v in s["rows"][0]["values"]] for s in (section(r, "r2"), section(r, "objects"), section(r, "domains"))],
+                         [["operations", "bytes"], ["count"], ["count", "bytes"]])
+        self.assertTrue(section(r, "r2")["note"] and section(r, "objects")["note"])
+        self.assertEqual([x["name"] for x in section(r, "domains")["rows"]], ["a.net"])
+        for query in [a[2] for a in asked if a[0] == "sql"]:
+            self.assertRegex(query, r"^SELECT .* WHERE accountTag = 'a{32}' AND \w+ >= '[\dTZ:-]+'.* GROUP BY .* LIMIT 10000$")
+
+    def test_kv_without_its_storage(self):
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d 00:00:00")
+        r, _ = self.through_sql({"events.kvRequests": [{"date": day, "namespaceId": "n", "actionType": "read", "requests": 60e3}],
+                                 "states.kvStorage": c.Failure("error", "Cloudflare is busy.")}, plan="free")
+        kv = section(r, "kv")
+        self.assertEqual((kv["error"], len(kv["rows"][0]["values"]), kv["meters"][0]["share"], kv["meters"][0]["today"]), ("", 2, 0.6, True))
+        self.assertIn("storage", kv["note"])
+
+    def test_one_sql_failure_stays_in_its_section(self):
+        r, _ = self.through_sql({"events.queuesMessages": c.Denied()})
+        self.assertEqual([(s["key"], s["denied"]) for s in r["sections"]], [("queues", True)])
+
+    def test_which_logins_are_in_the_keyring(self):
+        for source, answer in (("Encrypted file (/h/default.enc) with key in macOS Keychain", True), ("/h/.config/cloudflare/config/default.json", False),
+                               ("CLOUDFLARE_API_TOKEN", False), ("", False)):
+            self.assertEqual(c.in_keyring(source), answer)
 
     def test_free_plan_uses_todays_limits_and_costs_nothing(self):
         period = {"workers": [worker("2026-12-09", "x", 50e6, cpu=9e15)]}
@@ -319,7 +439,10 @@ class Tests(unittest.TestCase):
     def test_classify(self):
         self.assertEqual(c.classify("fetch failed: ENOTFOUND api.cloudflare.com").status, "offline")
         self.assertEqual(c.classify("You are not logged in. Run cf auth login").status, "signed-out")
-        self.assertEqual(c.classify("403 Forbidden").status, "error")
+        for refusal in ("403 Forbidden", "[10000] Authentication error 403 Forbidden Run cf auth login"):
+            self.assertEqual((c.classify(refusal).status, type(c.classify(refusal))), ("error", c.Denied))
+        self.assertNotIsInstance(c.classify("500 oops"), c.Denied)
+        self.assertEqual(c.classify("Status code: 503 503 Service Unavailable").status, "error")
 
 
 class Files(unittest.TestCase):
@@ -466,6 +589,11 @@ class Limits(unittest.TestCase):
         address, _ = self.serve(self.reply(b'{"errors":[{"message":"SECRET"}]}'))
         self.assertNotIn("SECRET", self.ask(address)[1])
 
+    def test_refusals_from_the_api(self):
+        for body, code in ((b"{}", 403), (b'{"errors":[{"message":"not authorized for that account SECRET"}]}', 200),
+                           (b'{"errors":[{"message":"zone does not have access to the path"}]}', 200)):
+            self.assertEqual(self.ask(self.serve(self.reply(body, code))[0]), ("error", c.Denied().message))
+
     def test_odd_answers_are_errors_not_offline(self):
         with mock.patch.object(c, "MAX_BYTES", 1000):
             self.assertEqual(self.ask(self.serve(self.reply(b'"' + b"x" * 2000 + b'"'))[0])[0], "error")
@@ -475,7 +603,7 @@ class Limits(unittest.TestCase):
     def test_an_absurd_period_is_ignored(self):
         odd = policy("workers", 0)
         odd["current_state"].update(billing_period_start="0001-01-02T00:00:00Z", billing_period_end="9999-12-30T00:00:00Z")
-        self.assertEqual(len(build([odd])["days"]), 31)
+        self.assertEqual(len(build([odd], workers={"workers": [worker("2026-12-09", "x", 5)]})["days"]), 31)
 
     def test_text_is_plain_and_short(self):
         self.assertEqual(c.text("a\nb\x1b[1m\u202ec"), "a b [1m c")

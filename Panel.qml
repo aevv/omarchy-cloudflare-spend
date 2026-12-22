@@ -26,7 +26,9 @@ Panel {
   readonly property color fg: Commons.Color.popups.text
   readonly property color dim: Util.alpha(fg, 0.6)
 
-  // Requests per day, stacked busiest Worker first; days still to come are empty.
+  readonly property bool hasTraffic: showReport && report.traffic !== ""
+
+  // Requests per day, stacked busiest Worker or domain first; days still to come are empty.
   readonly property var dayBars: {
     var bars = []
     if (!report) return bars
@@ -283,7 +285,7 @@ Panel {
     id: product
     required property int index
     // Falls back to an empty product while the list is shrinking.
-    readonly property var info: root.sections[index] || { key: "", title: "", error: "", headline: [], rows: [], more: 0, errors: 0, meters: [], note: "", alerts: [], stale: false }
+    readonly property var info: root.sections[index] || { key: "", title: "", error: "", denied: false, headline: [], rows: [], more: 0, errors: 0, meters: [], note: "", alerts: [], stale: false }
     readonly property bool expanded: !!root.service && root.service.isOpen(info.key)
     readonly property var worst: info.meters.length && info.meters[0].share !== null ? info.meters[0] : null
     readonly property bool alerting: info.alerts.length > 0
@@ -325,9 +327,9 @@ Panel {
         anchors.rightMargin: Style.space(8)
         anchors.verticalCenter: parent.verticalCenter
         elide: Text.ElideRight
-        color: product.info.error ? Commons.Color.urgent : root.dim
+        color: product.info.error && !product.info.denied ? Commons.Color.urgent : root.dim
         font.pixelSize: Style.font.bodySmall
-        text: product.info.error ? "unavailable"
+        text: product.info.denied ? "no permission" : product.info.error ? "unavailable"
           : (product.info.headline.length ? Format.values(product.info.headline) : "no usage") + (product.info.stale ? " · old" : "")
       }
       Label {
@@ -558,7 +560,7 @@ Panel {
               iconText: String.fromCodePoint(0xF03CC) // nf-md-open_in_new
               tooltipText: "Open the dashboard"
               foreground: root.fg
-              onClicked: { root.service.openDashboard("workers-and-pages"); root.close() }
+              onClicked: { root.service.openDashboard(root.hasTraffic && root.report.traffic === "workers" ? "workers-and-pages" : ""); root.close() }
             }
           }
 
@@ -639,9 +641,18 @@ Panel {
               : "Fetching usage…"
           }
 
-          // ---- Hero: spend this billing period.
+          // ---- An account with nothing in use.
+          Label {
+            visible: root.showReport && root.sections.length === 0
+            width: parent.width
+            wrapMode: Text.Wrap
+            color: root.dim
+            text: "Nothing in use on this account this billing period. Products show up here once they have usage."
+          }
+
+          // ---- Hero: spend this billing period, or what stands in for it.
           Item {
-            visible: root.showReport
+            visible: root.showReport && root.focusOn !== "none"
             width: parent.width
             height: Math.max(heroLeft.height, heroStats.height)
 
@@ -649,10 +660,12 @@ Panel {
               id: heroLeft
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
+              width: parent.width - heroStats.width - Style.space(24)
               spacing: Style.space(2)
               Caption {
                 text: root.focusOn === "limit" ? "CLOSEST TO A FREE LIMIT"
-                  : root.focusOn === "requests" ? "REQUESTS THIS PERIOD" : "SPEND THIS PERIOD"
+                  : root.focusOn === "requests" ? "REQUESTS THIS PERIOD"
+                  : root.focusOn === "fees" ? "PLAN FEES A MONTH" : "SPEND THIS PERIOD"
               }
               Label {
                 text: root.report ? Format.barAmount(root.report) : ""
@@ -660,14 +673,24 @@ Panel {
                 font.bold: true
               }
               Label {
-                visible: text !== ""
-                text: !root.report ? ""
-                  : root.focusOn === "limit" ? (root.report.closest ? root.report.closest.name + (root.report.closest.today ? " today" : "") : "nothing used yet")
-                  : root.report.fees > 0 && root.report.priced ? "+ " + Format.money(root.report.fees) + " a month in plan fees" : ""
+                visible: root.focusOn === "limit"
+                text: root.report && root.report.closest ? root.report.closest.name + (root.report.closest.today ? " today" : "") : "nothing used today"
                 color: root.dim
                 font.pixelSize: Style.font.bodySmall
               }
+              Repeater {
+                model: root.report ? Format.fees(root.report) : []
+                Label {
+                  required property var modelData
+                  width: heroLeft.width
+                  wrapMode: Text.Wrap
+                  text: (root.focusOn === "fees" ? "" : "+ ") + modelData
+                  color: root.dim
+                  font.pixelSize: Style.font.bodySmall
+                }
+              }
               Label {
+                visible: root.focusOn !== "fees"
                 text: root.report && root.focusOn === "limit" && root.report.closest && root.report.closest.today ? "resets at 00:00 UTC"
                   : root.report ? "resets " + Format.dayLabel(root.report.period.end) + " · "
                   + root.report.period.daysLeft + (root.report.period.daysLeft === 1 ? " day left" : " days left") : ""
@@ -682,8 +705,8 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(24)
               Stat { visible: root.focusOn === "spend"; label: "PROJECTED"; value: root.report ? Format.money(root.report.spend.projected) : "" }
-              Stat { visible: root.focusOn !== "requests"; label: "REQUESTS"; value: root.report ? Format.count(root.report.requests) : "" }
-              Stat { label: "ERRORS"; value: root.report ? Format.count(root.report.errors) : "" }
+              Stat { visible: root.hasTraffic && root.focusOn !== "requests"; label: "REQUESTS"; value: root.report ? Format.count(root.report.requests) : "" }
+              Stat { visible: root.hasTraffic; label: "ERRORS"; value: root.report ? Format.count(root.report.errors) : "" }
             }
           }
 
@@ -699,18 +722,18 @@ Panel {
             }
           }
 
-          PanelSeparator { visible: root.showReport; width: parent.width; foreground: root.fg }
+          PanelSeparator { visible: root.hasTraffic; width: parent.width; foreground: root.fg }
 
           // ---- Requests per day across the billing period.
           Column {
-            visible: root.showReport
+            visible: root.hasTraffic
             width: parent.width
             spacing: Style.space(8)
 
             Item {
               width: parent.width
               height: dayHeader.height
-              PanelSectionHeader { id: dayHeader; text: "REQUESTS PER DAY"; foreground: root.fg }
+              PanelSectionHeader { id: dayHeader; text: root.hasTraffic && root.report.traffic === "domains" ? "DOMAIN REQUESTS PER DAY" : "REQUESTS PER DAY"; foreground: root.fg }
               Label {
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
@@ -729,15 +752,15 @@ Panel {
             Item {
               width: parent.width
               height: dayAxis.height
-              Caption { id: dayAxis; text: root.report ? Format.dayLabel(root.report.days[0].date) : "" }
+              Caption { id: dayAxis; text: root.hasTraffic ? Format.dayLabel(root.report.days[0].date) : "" }
               Caption {
                 anchors.right: parent.right
-                text: root.report ? Format.dayLabel(root.report.days[root.report.days.length - 1].date) : ""
+                text: root.hasTraffic ? Format.dayLabel(root.report.days[root.report.days.length - 1].date) : ""
               }
             }
           }
 
-          PanelSeparator { visible: root.showReport; width: parent.width; foreground: root.fg }
+          PanelSeparator { visible: root.sections.length > 0; width: parent.width; foreground: root.fg }
 
           // ---- Products. Counted, not listed, so a refresh updates the rows in
           // place instead of rebuilding them and losing the scroll position.
@@ -754,20 +777,24 @@ Panel {
           }
 
           Caption {
-            visible: root.showReport
+            visible: root.showReport && text !== ""
             width: parent.width
             wrapMode: Text.Wrap
             font.letterSpacing: 0
             text: {
               if (!root.report) return ""
               var measured = root.report.spend.measured
-              var plan = Format.planName(root.report.plan) + ". "
-              var gaps = (root.report.spend.partial ? " Some products couldn't be read this time." : "")
+              var metered = Format.metered(root.report)
+              // Workers Free says nothing about an account that doesn't use them.
+              var plan = metered || root.report.plan !== "free" ? Format.planName(root.report.plan) + ". " : ""
+              var gaps = (root.report.keyring ? " Your login is in the system keyring, so Builds and Containers can't be read, nor can some of R2 and Durable Objects." : "")
+                + (root.report.spend.partial ? " Some products couldn't be read." : "")
                 + (root.report.truncated ? " Some usage was cut off, so totals are low." : "")
                 + (root.report.period.exact ? "" : " Billing dates unknown, so this is the calendar month.")
               if (root.report.plan === "unknown")
                 return plan + "This login can't read the account's subscriptions, so no prices are shown. Set the plan in the widget's settings." + gaps
               if (!root.report.priced) return plan + "Contract prices aren't public, so this shows usage only." + gaps
+              if (!metered) return plan + (root.sections.length ? "Traffic to your domains isn't billed by usage." : "") + gaps
               if (root.focusOn === "limit") return plan + "Daily limits reset at 00:00 UTC. Going over one stops that product rather than costing money." + gaps
               return plan + (measured.length ? measured.join(" and ") + " spend is Cloudflare's own figure; the rest is" : "All spend is")
                 + " estimated from usage and list prices. Leaves out plan fees and products not listed." + gaps

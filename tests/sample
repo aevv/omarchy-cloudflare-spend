@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
-"""Prints an invented report, for the preview picture: tests/sample > r.json; tests/look r.json preview.png workers"""
+"""Prints an invented report, for the preview picture: tests/sample > r.json; tests/look r.json preview.png workers
+tests/sample domains|empty|r2|contract|free|keyring prints one for another kind of account."""
 import importlib.machinery
 import importlib.util
 import json
@@ -38,9 +39,29 @@ results = {
     "objects": ({"calls": [], "recent": [], "periodic": [], "stored": []}, [], None),
     "queues": ({"usage": [row({"queueId": "1"}, billableOperations=640e3)]}, [{"queue_id": "1", "queue_name": "emails"}], None),
     "ai": ({"usage": []}, [], None), "containers": ({"usage": []}, [], None), "builds": ({"usage": [row({"date": DAYS[3]}, buildMinutes=210)]}, [], None),
-    "domains": ([{"zoneTag": "1", "days": [{"sum": {"requests": 21e6, "cachedRequests": 16e6, "bytes": 310e9}}]}], [{"id": "1", "name": "example.com"}], None),
+    "domains": ([{"zoneTag": "1", "days": [{"dimensions": {"date": day}, "sum": {
+        "requests": int(1.05e6 * (1 + 0.3 * math.sin(i))), "cachedRequests": 8e5, "bytes": 15.5e9}} for i, day in enumerate(DAYS)]}], [{"id": "1", "name": "example.com"}], None),
 }
-plan = [{"rate_plan": {"id": "workers_paid", "scope": "account"}, "state": "Paid", "frequency": "monthly", "currency": "USD", "price": 5}]
-report = c.build("a" * 32, results, [], NOW, plan, "auto", [{"id": "a" * 32, "name": "Example"}])
+def pays(id, name, price, **more):
+    return {"rate_plan": {"id": id, "public_name": name, "scope": "account", **more}, "state": "Paid", "frequency": "monthly", "currency": "USD", "price": price}
+
+
+plan = [pays("workers_paid", "Workers Paid", 5)]
+KINDS = {"domains": ({"domains"}, [pays("pro", "Pro Plan", 25, scope="zone")]), "empty": (set(), []), "r2": ({"r2"}, [pays("r2_paid", "R2 Paid", 0)]),
+         "contract": ({"workers", "r2", "domains"}, [pays("ent", "Enterprise", 0, is_contract=True)]), "free": ({"workers", "kv"}, []), "keyring": (set(results) - c.SQL_MISSING, plan)}
+if len(sys.argv) > 1:
+    used, plan = KINDS[sys.argv[1]]
+    nothing = lambda data: [] if isinstance(data, list) else {k: [] for k in data}
+    results = {k: (data if k in used else nothing(data), names, None) for k, (data, names, _) in results.items()}
+    if plan == []:  # Free counts today by itself
+        results = {k: (data, names, {part: [r for r in rows if r["dimensions"].get("date", DAYS[-1]) == DAYS[-1] and k == "workers"] for part, rows in data.items()}
+                       if k in c.DAILY else None) for k, (data, names, _) in results.items()}
+keyring = sys.argv[1:] == ["keyring"]
+if keyring:
+    results = {k: v for k, v in results.items() if k in used}
+    results["r2"][0]["operations"] = [row({"bucketName": "product-photos"}, requests=6.4e6)]
+    results["r2"][0]["calls"] = []
+    results["objects"] = ({"calls": [row({"namespaceId": "1", "type": "http", "status": "success"}, requests=52e3, errors=0)], "recent": []}, [{"id": "1", "class": "Room"}], None)
+report = c.build("a" * 32, results, [], NOW, plan, "auto", [{"id": "a" * 32, "name": "Example"}], keyring)
 report["period"]["exact"] = True
 json.dump(report, sys.stdout)
