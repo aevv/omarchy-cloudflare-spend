@@ -1,0 +1,46 @@
+#!/usr/bin/python3 -I
+"""Prints an invented report, for the preview picture: tests/sample > r.json; tests/look r.json preview.png workers"""
+import importlib.machinery
+import importlib.util
+import json
+import math
+import pathlib
+import sys
+from datetime import datetime, timedelta, timezone
+
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("collect", str(pathlib.Path(__file__).resolve().parent.parent / "collect"))
+c = importlib.util.module_from_spec(importlib.util.spec_from_loader("collect", loader))
+loader.exec_module(c)
+
+NOW = datetime(2026, 12, 20, 14, 30, tzinfo=timezone.utc)
+DAYS = ["2026-12-%02d" % d for d in range(1, 21)]
+
+
+def row(dims, **sums):
+    return {"dimensions": dims, "sum": sums}
+
+
+def held(field, **dims):
+    return lambda n: {"dimensions": {"date": DAYS[-1], **dims}, "max": {field: n}}
+
+
+workers = [row({"date": day, "scriptName": name}, requests=int(size * (1 + 0.35 * math.sin(i * 0.9 + k))), errors=errors, cpuTimeUs=size * 2600)
+           for i, day in enumerate(DAYS)
+           for k, (name, size, errors) in enumerate((("shop-api", 420e3, 3), ("image-resizer", 210e3, 0), ("auth", 90e3, 1), ("webhooks", 40e3, 0), ("status-page", 9e3, 0)))]
+hours = [row({"datetimeHour": c.stamp(NOW.replace(minute=0) - timedelta(hours=h))}, requests=int(3e4 * (1.4 + math.sin(h / 3))), errors=0) for h in range(24)]
+results = {
+    "workers": ({"workers": workers, "hours": hours, "pages": [], "pageHours": []}, [], None),
+    "r2": ({"calls": [row({"bucketName": "product-photos", "actionType": a, "storageClass": "Standard"}, requests=n) for a, n in (("GetObject", 6.2e6), ("PutObject", 180e3))],
+            "stored": [held("payloadSize", bucketName="product-photos", storageClass="Standard")(64e9)]}, [], None),
+    "d1": ({"usage": [row({"databaseId": "1"}, rowsRead=9.1e9, rowsWritten=4e6)], "stored": [held("databaseSizeBytes", databaseId="1")(1.8e9)]}, [{"uuid": "1", "name": "orders"}], None),
+    "kv": ({"usage": [row({"namespaceId": "1", "actionType": "read"}, requests=7.4e6)], "stored": []}, [{"id": "1", "title": "sessions"}], None),
+    "objects": ({"calls": [], "recent": [], "periodic": [], "stored": []}, [], None),
+    "queues": ({"usage": [row({"queueId": "1"}, billableOperations=640e3)]}, [{"queue_id": "1", "queue_name": "emails"}], None),
+    "ai": ({"usage": []}, [], None), "containers": ({"usage": []}, [], None), "builds": ({"usage": [row({"date": DAYS[3]}, buildMinutes=210)]}, [], None),
+    "domains": ([{"zoneTag": "1", "days": [{"sum": {"requests": 21e6, "cachedRequests": 16e6, "bytes": 310e9}}]}], [{"id": "1", "name": "example.com"}], None),
+}
+plan = [{"rate_plan": {"id": "workers_paid", "scope": "account"}, "state": "Paid", "frequency": "monthly", "currency": "USD", "price": 5}]
+report = c.build("a" * 32, results, [], NOW, plan, "auto", [{"id": "a" * 32, "name": "Example"}])
+report["period"]["exact"] = True
+json.dump(report, sys.stdout)

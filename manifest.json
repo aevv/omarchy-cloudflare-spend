@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "id": "aevv.cloudflare-spend",
+  "name": "Cloudflare Spend",
+  "version": "1.0.0",
+  "author": "aevv",
+  "description": "Cloudflare spend, projections and usage against your plan's allowances",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Cloudflare Spend",
+    "description": "Cloudflare spend, with usage against the plan's included amounts",
+    "category": "Info",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "autoRefresh": true,
+      "refreshSeconds": 300,
+      "plan": "auto"
+    },
+    "schema": [
+      {
+        "key": "autoRefresh",
+        "type": "boolean",
+        "label": "Refresh Cloudflare in the background",
+        "defaultValue": true
+      },
+      {
+        "key": "refreshSeconds",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 60,
+        "max": 3600,
+        "step": 60,
+        "defaultValue": 300
+      },
+      {
+        "key": "plan",
+        "type": "string",
+        "label": "Workers plan: auto, free, paid or enterprise",
+        "defaultValue": "auto"
+      },
+      {
+        "key": "accountId",
+        "type": "string",
+        "label": "Account ID (blank uses the first; the panel sets this)",
+        "defaultValue": ""
+      },
+      {
+        "key": "profile",
+        "type": "string",
+        "label": "cf auth profile (blank uses the default)",
+        "defaultValue": ""
+      }
+    ]
+  }
+}

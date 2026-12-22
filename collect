@@ -1,0 +1,1151 @@
+#!/usr/bin/python3 -I
+"""Prints one JSON report of Cloudflare usage and spend for the bar plugin.
+
+Read-only. Workers and Durable Objects spend is Cloudflare's own running
+balance (from the spend policies on the account); all other spend and every
+projection are estimates: usage times the list prices in each product's meters.
+The account's subscriptions say which plan it is on. Free accounts get their
+daily limits instead of prices; contracts have private prices, so they get usage
+alone.
+
+Options: --account ID, --profile NAME (a cf auth profile), --plan auto|free|paid|enterprise.
+Use --login to launch interactive cf authentication instead of collecting.
+Two more options do no network calls and are how the panel reaches its files:
+--show-state prints the theme's colours and which products are open, and
+--save-open workers,r2 remembers the latter.
+
+Each product is one block under PRODUCTS: a GraphQL query, an optional cf list
+that adds names, and a build function returning its section of the panel. If one
+product fails, only its section says so.
+
+`cf` makes every call it supports, and refreshes the login as it does. It has no
+command for the GraphQL Analytics API, so those queries are sent directly with
+cf's token. Always exits 0; a failure is reported as
+{"status": "signed-out" | "offline" | "error", "message": ...}.
+
+Everything read here, from the network, cf or disk, has a size limit, and a
+watchdog ends the run at DEADLINE whatever it is waiting for.
+"""
+import argparse
+import calendar
+import http.client
+import json
+import os
+import re
+import secrets
+import selectors
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+
+GRAPHQL = "https://api.cloudflare.com/client/v4/graphql"
+MAX_BYTES = 8 * 1024 * 1024      # one reply from the API or cf
+MAX_FILE = 4 * 1024 * 1024
+MAX_REPORT = 512 * 1024
+MAX_ACCOUNTS = 100
+CF_SECONDS = 30
+DEADLINE = 120        # seconds for a whole run
+LONGEST_PERIOD = timedelta(days=62)
+ROWS = 10000
+SHOWN = 12            # resources listed per product
+ACCOUNT_ID = re.compile(r"[0-9a-f]{32}")
+GB = 1e9
+GIB = 2 ** 30
+
+NAMES_FOR = 3600      # seconds to reuse the lists of resource names
+NAME_FIELDS = ("id", "uuid", "name", "class", "script", "file_size", "title", "queue_id", "queue_name",
+               "production_script_name", "preview_script_name")
+ZONES_PER_QUERY = 10  # Cloudflare's limit
+
+NEAR = 0.8            # share of a spend threshold or allowance that raises an alert
+SPIKE_ERRORS = 10     # errors in the last two hours, and
+SPIKE_RATE = 0.05     # share of requests failing, that together count as a spike
+
+# Cloudflare counts a visitor closing a tab or socket as a Durable Object error.
+# It isn't a fault in the code, so it isn't counted as one here.
+HANGUPS = {"clientDisconnected", "responseStreamDisconnected"}
+
+
+class Failure(Exception):
+    def __init__(self, status, message=""):
+        message = clean(message, 300)
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+def clean(value, size):
+    """Text for the panel: short, and without control or direction-changing characters."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069]", " ", str(value)[:size])
+
+
+# ---- Files. The checks are made on the opened file, so it can't be swapped after them.
+
+def read_file(path, limit=MAX_FILE, private=False, linked=False):
+    """A regular file of this user's, as text. Links, pipes and big files raise OSError.
+    private: also refuse one that others can read or write.
+    linked: allow a link, and any owner, for a file whose content isn't trusted anyway."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | (0 if linked else os.O_NOFOLLOW))
+    with open(fd, "rb") as f:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not (linked or info.st_uid == os.geteuid()) or (private and info.st_mode & 0o066):
+            raise OSError("not a plain file of yours: " + path)
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise OSError("too big: " + path)
+    return data.decode()
+
+
+def write_file(path, content):
+    """Replace a file in one step, readable only by this user. A link there is replaced, not followed."""
+    folder, name = os.path.split(path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    at = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if os.fstat(at).st_uid != os.geteuid():
+            raise OSError("not your folder: " + folder)
+        temporary = ".%s.%s" % (name, secrets.token_hex(8))
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=at)
+        try:
+            with open(fd, "w") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(fd)
+            os.replace(temporary, name, src_dir_fd=at, dst_dir_fd=at)
+        except BaseException:
+            os.unlink(temporary, dir_fd=at)
+            raise
+    finally:
+        os.close(at)
+
+
+# ---- Child processes.
+
+children, children_lock = set(), threading.RLock()
+closing = threading.Event()  # set once the run is being abandoned, so nothing new starts
+
+
+def stop(child):
+    """End a child and everything it started. A moment's grace, as cf may be saving a refreshed login."""
+    with children_lock:
+        if child.returncode is not None:
+            return
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+            for _ in range(20):
+                # WNOWAIT leaves it unreaped, so its number can't be reused before the second signal.
+                if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+                    break
+                time.sleep(0.1)
+            os.killpg(child.pid, signal.SIGKILL)
+        except (ProcessLookupError, ChildProcessError):
+            pass
+        child.wait()
+
+
+def run(command, seconds, limit, **options):
+    """(exit code, stdout, stderr), giving up as soon as it takes too long or says too much."""
+    if closing.is_set():
+        raise Failure("offline", "Stopped")
+    ends = time.monotonic() + seconds
+    child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=True, **options)
+    children.add(child)
+    said = {child.stdout: bytearray(), child.stderr: bytearray()}
+    try:
+        with selectors.DefaultSelector() as ready:
+            for stream in said:
+                ready.register(stream, selectors.EVENT_READ)
+            while ready.get_map():
+                left = ends - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(command, seconds)
+                for key, _ in ready.select(left):
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        ready.unregister(key.fileobj)
+                    said[key.fileobj] += chunk
+                    if len(said[key.fileobj]) > limit:
+                        raise Failure("error", "cf returned more than expected")
+        child.wait(max(0.1, ends - time.monotonic()))
+    finally:
+        stop(child)
+        children.discard(child)
+        for stream in said:
+            stream.close()
+    return (child.returncode, *(said[s].decode(errors="replace") for s in (child.stdout, child.stderr)))
+
+
+def classify(text):
+    """Turn a cf error into a Failure."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text[:5000])
+    text = " ".join(re.sub(r"[┌│└●→]", " ", text).split())[:300]
+    if re.search(r"ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|ETIMEDOUT|fetch failed|timed? ?out|network", text, re.I):
+        return Failure("offline", "cf could not reach Cloudflare")
+    if re.search(r"not (logged|signed) in|not authenticated|log ?in|401|unauthori[sz]ed|invalid_grant", text, re.I):
+        return Failure("signed-out", "Sign in with cf")
+    return Failure("error", "cf failed. Check the selected profile and its permissions.")
+
+
+class Login:
+    """Which login and account every call uses, set once by collect()."""
+    profile, account, source = "", "", ""
+    executable = None
+
+
+def cloudflare_cli(profile):
+    """Reject unrelated commands named cf. Help output cannot prove authenticity."""
+    if profile and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", profile):
+        raise Failure("error", "Invalid cf profile name")
+    path = shutil.which("cf")
+    if not path:
+        raise Failure("error", "cf is not installed or not on PATH")
+    path = os.path.abspath(path)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLOUDFLARE_", "CF_"))}
+    try:
+        code, out, err = run([path, "--help"], 10, 512 * 1024, cwd=os.path.expanduser("~"), env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Failure("error", "Could not run cf --help. Check your Cloudflare CLI installation.")
+    if code or not re.search(r"\bCloudflare CLI\b", out + "\n" + err, re.I):
+        raise Failure("error", "The cf on PATH was not recognized as the Cloudflare CLI.")
+    return path
+
+
+def login(profile):
+    try:
+        path = cloudflare_cli(profile)
+        args = ["create", profile] if profile and profile != "default" else ["login"]
+        os.chdir(os.path.expanduser("~"))
+        os.execv(path, [path, "auth", *args])
+    except Failure as e:
+        sys.exit(e.message)
+    except OSError:
+        sys.exit("Could not start Cloudflare sign-in")
+
+
+def cf(*args):
+    command = [Login.executable, *args, "--quiet"] + (["--profile", Login.profile] if Login.profile else [])
+    env = {**os.environ, **({"CLOUDFLARE_ACCOUNT_ID": Login.account} if Login.account else {})}
+    try:
+        # From home, so a profile bound to some project folder isn't picked up.
+        code, out, err = run(command, CF_SECONDS, MAX_BYTES, env=env, cwd=os.path.expanduser("~"))
+    except FileNotFoundError:
+        raise Failure("error", "cf is not installed or not on PATH")
+    except subprocess.TimeoutExpired:
+        raise Failure("offline", "cf timed out")
+    try:
+        if code == 0:
+            return json.loads(out)
+    except ValueError:
+        pass
+    raise classify(err[:2500] + out[:2500])
+
+
+def listing(*args):
+    found = cf(*args)
+    if isinstance(found, dict):  # r2 wraps its list: {"buckets": [...]}
+        found = next((v for v in found.values() if isinstance(v, list)), [])
+    return [x for x in found or [] if isinstance(x, dict)]
+
+
+def listing_pages(args, size, pages):
+    """A cf list read page by page. size 0: the command has no pages."""
+    if not size:
+        return listing(*args)
+    found = []
+    for page in range(1, pages + 1):
+        more = listing(*args, "--per-page", str(size), *(("--page", str(page)) if pages > 1 else ()))
+        found += more[:size]
+        if len(more) < size:
+            break
+    return found
+
+
+def cache_path():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, "aevv.cloudflare-spend", "names.json")
+
+
+def plain_names(found):
+    """Just the fields the panel uses, and only simple values."""
+    return [{k: x[k] for k in NAME_FIELDS if isinstance(x.get(k), (str, int, float))} for x in found if isinstance(x, dict)]
+
+
+def load_cache():
+    """The saved lists that still look right; anything else is dropped and fetched again."""
+    try:
+        found = json.loads(read_file(cache_path()))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return {slot: {"at": kept["at"], "list": plain_names(kept["list"])} for slot, kept in found.items()
+            if isinstance(kept, dict) and isinstance(kept.get("at"), (int, float)) and isinstance(kept.get("list"), list)
+            } if isinstance(found, dict) else {}
+
+
+def save_cache(cache):
+    try:
+        content = json.dumps(cache)
+        if len(content) <= MAX_FILE:
+            write_file(cache_path(), content)
+    except OSError:
+        pass  # only costs a slower refresh
+
+
+def named(cache, account, key, source, now):
+    """A cf list, reused for NAMES_FOR and for longer if cf can't be reached."""
+    slot = account + "/" + key
+    kept = cache.get(slot) or {}
+    if kept and 0 <= now.timestamp() - kept["at"] < NAMES_FOR:
+        return kept["list"]
+    try:
+        found = listing_pages(*source)
+    except Failure as e:
+        if e.status == "signed-out":
+            raise
+        return kept.get("list", [])
+    cache[slot] = {"at": now.timestamp(), "list": plain_names(found)}
+    return cache[slot]["list"]
+
+
+def token_path(source):
+    """The login file cf says it used, if it is one of cf's own."""
+    base = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "cloudflare", "config")
+    found = re.search(r"from (/.+\.json)$", source)
+    path = os.path.normpath(found.group(1)) if found else os.path.join(base, (Login.profile or "default") + ".json")
+    return path if os.path.dirname(path) == base else ""
+
+
+def token():
+    if "CLOUDFLARE_API_TOKEN" in Login.source and os.environ.get("CLOUDFLARE_API_TOKEN"):
+        found = os.environ["CLOUDFLARE_API_TOKEN"]
+    else:
+        try:
+            found = json.loads(read_file(token_path(Login.source), private=True))["oauth_token"]
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            raise Failure("error", "cf is signed in, but keeps its login where this can't read it (the system keyring?). "
+                                   "Check login file permissions (0600) or set CLOUDFLARE_API_TOKEN.")
+    # A line break would add headers of its own. Never put the value in a message.
+    if not isinstance(found, str) or not re.fullmatch(r"[\x21-\x7e]{1,16384}", found):
+        raise Failure("error", "The Cloudflare login isn't in a form this understands")
+    return found
+
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib would send the token along to wherever a redirect points."""
+    def redirect_request(self, *args):
+        return None
+
+
+opener = urllib.request.build_opener(NoRedirects)
+
+
+def graphql(query, variables):
+    request = urllib.request.Request(
+        GRAPHQL, json.dumps({"query": query, "variables": variables}).encode(),
+        {"Authorization": "Bearer " + token(), "Content-Type": "application/json", "User-Agent": "omarchy-cloudflare-spend/1"})
+    for attempt in (1, 2):
+        try:
+            with opener.open(request, timeout=20) as response:
+                raw = response.read(MAX_BYTES + 1)
+            if len(raw) > MAX_BYTES:
+                raise Failure("error", "The Analytics API returned more than expected")
+            body = json.loads(raw)
+            break
+        except urllib.error.HTTPError as e:
+            e.close()
+            raise Failure("signed-out" if e.code == 401 else "error", "Analytics API returned HTTP %d" % e.code)
+        except (OSError, ValueError, http.client.HTTPException):  # a dropped connection: try once more
+            if attempt == 2:
+                raise Failure("offline", "Couldn't reach Cloudflare for this")
+    try:
+        if body.get("errors"):
+            raise Failure("error", "Analytics query failed")
+        return body["data"]["viewer"]
+    except (AttributeError, KeyError, IndexError, TypeError):
+        raise Failure("error", "The Analytics API answered in a form this doesn't understand")
+
+
+def account_query(body):
+    return ("query ($a: String!, $d: Date!, $t: Time!, $day: Time!, $recent: Time!) "
+            "{ viewer { accounts(filter: {accountTag: $a}) { " + body.replace("LIMIT", "limit: %d" % ROWS) + " } } }")
+
+
+# ---- Helpers for reading rows.
+
+def stamp(when):
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def text(value):
+    return clean(value, 80)
+
+
+def by(rows, dimension, *fields):
+    """Sum fields per value of one dimension."""
+    out = {}
+    for row in rows:
+        entry = out.setdefault(row["dimensions"][dimension], dict.fromkeys(fields, 0))
+        for field in fields:
+            entry[field] += row["sum"].get(field) or 0
+    return out
+
+
+def total(table, field):
+    return sum(entry[field] for entry in table.values())
+
+
+def latest(rows, dimension, *fields):
+    """The most recent day's level per value of one dimension, fields added up."""
+    out = {}
+    for row in sorted(rows, key=lambda r: r["dimensions"]["date"]):
+        out[row["dimensions"][dimension]] = sum(row["max"].get(f) or 0 for f in fields)
+    return out
+
+
+def value(amount, unit="count", suffix=""):
+    """One number for the panel to format: unit is count, bytes or ms."""
+    return {"n": amount, "unit": unit, "suffix": suffix}
+
+
+def meter(name, used, included, price, per=1.0, unit="count", level=False, whole=False, free=None, daily=False, over=None):
+    """Usage of one billed thing. price is USD per `per` units past `included`.
+    level: an amount held, like storage, so it isn't projected forward.
+    whole: overage is rounded up to the next `per`.
+    free: what Workers Free allows, as (amount, "day" | "month" | "total"), where
+      going over is refused rather than billed; False if Free has no such limit;
+      None if the plan makes no difference.
+    daily: `used` and `included` are today's on every plan. The period's bill then
+      can't be worked out from them, so `over` is the billable amount so far."""
+    return {"name": name, "used": used, "included": included, "price": price, "per": per, "unit": unit,
+            "level": level, "whole": whole, "free": free, "daily": daily, "over": over}
+
+
+def cost(m, used):
+    over = max(0.0, used - m["included"]) / m["per"]
+    if m["whole"]:
+        over = -(-over // 1)
+    return over * m["price"]
+
+
+def spike(requests, errors):
+    return errors >= SPIKE_ERRORS and errors >= SPIKE_RATE * requests
+
+
+# ---- Products. Prices are for Workers Paid, checked 2026-12-22 against
+# https://developers.cloudflare.com/workers/platform/pricing/ and, for R2, Builds
+# and Workers AI, /r2/pricing/, /workers/ci-cd/builds/limits-and-pricing/ and
+# /workers-ai/platform/pricing/.
+#
+# build(data, names, ctx) gets the query's result, the cf list and the Context,
+# and returns {"headline": [values], "rows": [...], "meters": [...]} plus
+# optional "alerts" and "note". No rows and no usage hides the section.
+
+class Context:
+    def __init__(self, now, start, end, plan="paid", r2_since=None):
+        self.now, self.start, self.end, self.plan = now, start, end, plan
+        self.r2_since = r2_since  # when the R2 subscription started, if known
+        self.midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        self.day_elapsed = max((now - self.midnight) / timedelta(days=1), 1 / 24)
+        # The first hours of a period would project wildly from almost nothing.
+        self.elapsed = max((now - start) / (end - start), 1 / 31)
+        self.hour = now.replace(minute=0, second=0, microsecond=0)
+
+
+WORKERS_QUERY = account_query("""
+    workers: workersInvocationsAdaptive(LIMIT, filter: {datetime_geq: $t}) {
+      dimensions { date scriptName } sum { requests errors cpuTimeUs } }
+    hours: workersInvocationsAdaptive(LIMIT, filter: {datetime_geq: $day}) {
+      dimensions { datetimeHour } sum { requests errors } }
+    pages: pagesFunctionsInvocationsAdaptiveGroups(LIMIT, filter: {datetime_geq: $t}) {
+      dimensions { date scriptName } sum { requests errors } }
+    pageHours: pagesFunctionsInvocationsAdaptiveGroups(LIMIT, filter: {datetime_geq: $day}) {
+      dimensions { datetimeHour } sum { requests errors } }""")
+
+
+def build_workers(data, names, ctx):
+    # Pages Functions are billed as Workers and share their allowance.
+    projects = {p[k]: p.get("name") for p in names for k in ("production_script_name", "preview_script_name") if p.get(k)}
+    functions = {row["dimensions"]["scriptName"] for row in data["pages"]}
+    data = {"workers": data["workers"] + data["pages"], "hours": data["hours"] + data["pageHours"]}
+    workers = by(data["workers"], "scriptName", "requests", "errors", "cpuTimeUs")
+    ranked = sorted(workers.items(), key=lambda kv: -kv[1]["requests"])
+    hourly = by(data["hours"], "datetimeHour", "requests", "errors")
+    hours = [dict(hourly.get(stamp(ctx.hour - timedelta(hours=i)), {"requests": 0, "errors": 0})) for i in range(23, -1, -1)]
+
+    # The last full hour plus this one, so the top of the hour isn't blind.
+    requests, errors = (sum(h[k] for h in hours[-2:]) for k in ("requests", "errors"))
+    alerts = ["%d of %d Worker requests failed in the last two hours" % (errors, requests)] if spike(requests, errors) else []
+
+    top = [name for name, _ in ranked[:4]]
+    found = {}
+    for row in data["workers"]:
+        entry = found.setdefault(row["dimensions"]["date"], {"requests": 0, "errors": 0, "split": [0] * 5})
+        n, name = row["sum"].get("requests") or 0, row["dimensions"]["scriptName"]
+        entry["requests"] += n
+        entry["errors"] += row["sum"].get("errors") or 0
+        entry["split"][top.index(name) if name in top else 4] += n
+    days, day = [], ctx.start.date()
+    while day < ctx.end.date():
+        days.append({"date": day.isoformat(), "future": day > ctx.now.date(),
+                     **found.get(day.isoformat(), {"requests": 0, "errors": 0, "split": [0] * 5})})
+        day += timedelta(days=1)
+
+    return {
+        "headline": [value(total(workers, "requests"), suffix="requests")],
+        "rows": [{"name": text(projects.get(n) or n), "detail": "Pages" if n in functions else "", "errors": w["errors"],
+                  "path": ("pages/view/%s" % projects[n] if n in projects else "workers-and-pages") if n in functions
+                  else "workers/services/view/%s/production/metrics" % n,
+                  "values": [value(w["requests"]), value(w["cpuTimeUs"] / 1000, "ms", "CPU")]} for n, w in ranked],
+        "meters": [meter("requests", total(workers, "requests"), 10e6, 0.30, 1e6, free=(100e3, "day")),
+                   meter("CPU time", total(workers, "cpuTimeUs") / 1000, 30e6, 0.02, 1e6, "ms", free=False)],
+        "note": "Pages Functions report no CPU time, so theirs is left out." if functions else "",
+        "alerts": alerts,
+        "chart": {"hours": hours, "days": days, "requests": total(workers, "requests"), "errors": total(workers, "errors")},
+    }
+
+
+OBJECTS_QUERY = account_query("""
+    calls: durableObjectsInvocationsAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { namespaceId type status } sum { requests errors } }
+    recent: durableObjectsInvocationsAdaptiveGroups(LIMIT, filter: {datetime_geq: $recent}) {
+      dimensions { status } sum { requests errors } }
+    periodic: durableObjectsPeriodicGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { namespaceId } sum { duration rowsRead rowsWritten inboundWebsocketMsgCount } }
+    stored: durableObjectsSqlStorageGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { date namespaceId } max { storedBytes } }""")
+
+
+def without_hangups(rows):
+    return [{**r, "sum": {**r["sum"], "errors": 0}} if r["dimensions"].get("status") in HANGUPS else r for r in rows]
+
+
+def build_objects(data, names, ctx):
+    calls = by(without_hangups(data["calls"]), "namespaceId", "requests", "errors")
+    periodic = by(data["periodic"], "namespaceId", "duration", "rowsRead", "rowsWritten", "inboundWebsocketMsgCount")
+    stored = latest(data["stored"], "namespaceId", "storedBytes")
+    # Hibernation events are incoming WebSocket messages, billed 20 to 1.
+    messages = sum(r["sum"].get("requests") or 0 for r in data["calls"] if r["dimensions"].get("type") == "hibernation")
+    requests = total(calls, "requests")
+    billed = requests - messages + (messages + total(periodic, "inboundWebsocketMsgCount")) / 20
+
+    recent = without_hangups(data["recent"])
+    n, errors = (sum(r["sum"].get(k) or 0 for r in recent) for k in ("requests", "errors"))
+    alerts = ["%d of %d Durable Object requests failed in the last two hours" % (errors, n)] if spike(n, errors) else []
+
+    known = {x.get("id"): x for x in names}
+    rows = []
+    for key in set(known) | set(calls) | set(periodic) | set(stored):
+        info, called = known.get(key, {}), calls.get(key, {"requests": 0, "errors": 0})
+        rows.append({"name": text(info.get("class") or key), "detail": text(info.get("script") or ""),
+                     "errors": called["errors"], "path": "workers/durable-objects",
+                     "values": [value(called["requests"]), value(stored.get(key, 0), "bytes")]})
+    return {
+        "headline": [value(requests, suffix="requests")],
+        "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])),
+        "meters": [meter("requests", billed, 1e6, 0.15, 1e6, whole=True, free=(100e3, "day")),
+                   meter("GB-s active", total(periodic, "duration"), 400e3, 12.50, 1e6, whole=True, free=(13e3, "day")),
+                   meter("rows read", total(periodic, "rowsRead"), 25e9, 0.001, 1e6, free=(5e6, "day")),
+                   meter("rows written", total(periodic, "rowsWritten"), 50e6, 1.00, 1e6, free=(100e3, "day")),
+                   meter("stored", sum(stored.values()), 5 * GB, 0.20, GB, "bytes", level=True, free=(5 * GB, "total"))],
+        "alerts": alerts,
+    }
+
+
+D1_QUERY = account_query("""
+    usage: d1AnalyticsAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { databaseId } sum { rowsRead rowsWritten } }
+    stored: d1StorageAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { date databaseId } max { databaseSizeBytes } }""")
+
+
+def build_d1(data, names, ctx):
+    usage = by(data["usage"], "databaseId", "rowsRead", "rowsWritten")
+    stored = latest(data["stored"], "databaseId", "databaseSizeBytes")
+    known = {x.get("uuid"): x for x in names}
+    rows = []
+    for key in set(known) | set(usage) | set(stored):
+        info, used = known.get(key, {}), usage.get(key, {"rowsRead": 0, "rowsWritten": 0})
+        rows.append({"name": text(info.get("name") or key), "path": "workers/d1",
+                     "values": [value(used["rowsRead"], suffix="read"), value(used["rowsWritten"], suffix="written"),
+                                value(stored.get(key) or info.get("file_size") or 0, "bytes")]})
+    return {
+        "headline": [value(total(usage, "rowsRead"), suffix="rows read")],
+        "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])),
+        "meters": [meter("rows read", total(usage, "rowsRead"), 25e9, 0.001, 1e6, free=(5e6, "day")),
+                   meter("rows written", total(usage, "rowsWritten"), 50e6, 1.00, 1e6, free=(100e3, "day")),
+                   meter("stored", sum(stored.values()), 5 * GB, 0.75, GB, "bytes", level=True, free=(5 * GB, "total"))],
+    }
+
+
+R2_QUERY = account_query("""
+    calls: r2OperationsAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { bucketName actionType storageClass } sum { requests responseObjectSize } }
+    stored: r2StorageAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { date bucketName storageClass } max { payloadSize metadataSize } }""")
+
+R2_READS = {"HeadBucket", "HeadObject", "GetObject", "UsageSummary", "GetBucketEncryption", "GetBucketLocation",
+            "GetBucketCors", "GetBucketLifecycleConfiguration"}
+R2_FREE = {"DeleteObject", "DeleteBucket", "AbortMultipartUpload"}
+# Storage goes up for new subscriptions first, then for the ones that already existed.
+R2_NEW_PRICE, R2_NEW_PRICE_FOR_ALL = date(2027, 1, 1), date(2027, 3, 15)
+
+
+def r2_operations(rows):
+    """Requests per bucket, as (reads, writes)."""
+    reads, writes = {}, {}
+    for row in rows:
+        action, bucket = row["dimensions"]["actionType"], row["dimensions"]["bucketName"]
+        if action not in R2_FREE:
+            # Anything unrecognised counts as a write, the dearer of the two.
+            side = reads if action in R2_READS else writes
+            side[bucket] = side.get(bucket, 0) + (row["sum"].get("requests") or 0)
+    return reads, writes
+
+
+def build_r2(data, names, ctx):
+    def split(rows):
+        rare = [r for r in rows if r["dimensions"].get("storageClass") == "InfrequentAccess"]
+        return [r for r in rows if r["dimensions"].get("storageClass") != "InfrequentAccess"], rare
+
+    calls, rare_calls = split(data["calls"])
+    held, rare_held = split(data["stored"])
+    (reads, writes), (rare_reads, rare_writes) = r2_operations(calls), r2_operations(rare_calls)
+    stored, rare_stored = (latest(x, "bucketName", "payloadSize", "metadataSize") for x in (held, rare_held))
+    both = lambda a, b, key: a.get(key, 0) + b.get(key, 0)
+    buckets = {b.get("name") for b in names}.union(reads, writes, stored, rare_reads, rare_writes, rare_stored)
+    rows = [{"name": text(b), "path": "r2/overview",
+             "values": [value(both(reads, rare_reads, b), suffix="read"), value(both(writes, rare_writes, b), suffix="written"),
+                        value(both(stored, rare_stored, b), "bytes")]}
+            for b in buckets if b]  # listing buckets has no bucket
+
+    today, since = ctx.now.date(), ctx.r2_since
+    raised = today >= R2_NEW_PRICE_FOR_ALL or (since is not None and today >= since >= R2_NEW_PRICE)
+    # Infrequent Access has no free amount, so its meters only show up once used.
+    retrieved = sum(r["sum"].get("responseObjectSize") or 0 for r in rare_calls if r["dimensions"]["actionType"] == "GetObject")
+    return {
+        "headline": [value(sum(reads.values()) + sum(rare_reads.values()), suffix="reads")],
+        "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])),
+        "meters": [meter("reads (class B)", sum(reads.values()), 10e6, 0.36, 1e6, whole=True),
+                   meter("writes (class A)", sum(writes.values()), 1e6, 4.50, 1e6, whole=True),
+                   meter("stored", sum(stored.values()), 10 * GB, 0.0185 if raised else 0.015, GB, "bytes", level=True, whole=True),
+                   meter("infrequent reads", sum(rare_reads.values()), 0, 0.90, 1e6, whole=True),
+                   meter("infrequent writes", sum(rare_writes.values()), 0, 9.00, 1e6, whole=True),
+                   meter("infrequent retrieval", retrieved, 0, 0.01, GB, "bytes", whole=True),
+                   meter("infrequent stored", sum(rare_stored.values()), 0, 0.01, GB, "bytes", level=True, whole=True)],
+        "note": "Infrequent Access bills at least 30 days per object; early deletes aren't counted here." if sum(rare_stored.values()) else "",
+    }
+
+
+KV_QUERY = account_query("""
+    usage: kvOperationsAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { namespaceId actionType } sum { requests } }
+    stored: kvStorageAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { date namespaceId } max { byteCount } }""")
+
+
+def build_kv(data, names, ctx):
+    actions = by(data["usage"], "actionType", "requests")
+    each = {kind: by([r for r in data["usage"] if (r["dimensions"]["actionType"] == "read") == (kind == "read")], "namespaceId", "requests")
+            for kind in ("read", "other")}
+    stored = latest(data["stored"], "namespaceId", "byteCount")
+    known = {x.get("id"): x for x in names}
+    count = lambda kind, key: each[kind].get(key, {"requests": 0})["requests"]
+    rows = [{"name": text(known.get(key, {}).get("title") or key), "path": "workers/kv/namespaces",
+             "values": [value(count("read", key), suffix="read"), value(count("other", key), suffix="other"), value(stored.get(key, 0), "bytes")]}
+            for key in set(known).union(each["read"], each["other"], stored)]
+    used = lambda action: actions.get(action, {"requests": 0})["requests"]
+    return {
+        "headline": [value(used("read"), suffix="reads")],
+        "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])),
+        "meters": [meter("reads", used("read"), 10e6, 0.50, 1e6, free=(100e3, "day")),
+                   meter("writes", used("write"), 1e6, 5.00, 1e6, free=(1e3, "day")),
+                   meter("deletes", used("delete"), 1e6, 5.00, 1e6, free=(1e3, "day")),
+                   meter("lists", used("list"), 1e6, 5.00, 1e6, free=(1e3, "day")),
+                   meter("stored", sum(stored.values()), GB, 0.50, GB, "bytes", level=True, free=(GB, "total"))],
+    }
+
+
+QUEUES_QUERY = account_query("""
+    usage: queueMessageOperationsAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { queueId } sum { billableOperations } }""")
+
+
+def build_queues(data, names, ctx):
+    usage = by(data["usage"], "queueId", "billableOperations")
+    known = {x.get("queue_id"): x.get("queue_name") for x in names}
+    operations = total(usage, "billableOperations")
+    rows = [{"name": text(known.get(key) or key), "path": "workers/queues",
+             "values": [value(usage.get(key, {"billableOperations": 0})["billableOperations"], suffix="operations")]}
+            for key in set(known) | set(usage)]
+    return {"headline": [value(operations, suffix="operations")],
+            "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])),
+            "meters": [meter("operations", operations, 1e6, 0.40, 1e6, free=(10e3, "day"))]}
+
+
+AI_QUERY = account_query("""
+    usage: aiInferenceAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { date modelId } sum { totalNeurons } }""")
+AI_DAILY = 10e3  # neurons a day, on every plan
+
+
+def build_ai(data, names, ctx):
+    models, days = (by(data["usage"], k, "totalNeurons") for k in ("modelId", "date"))
+    today = days.get(ctx.now.date().isoformat(), {"totalNeurons": 0})["totalNeurons"]
+    over = sum(max(0, d["totalNeurons"] - AI_DAILY) for d in days.values())
+    return {"headline": [value(total(models, "totalNeurons"), suffix="neurons")],
+            "rows": [{"name": text(m), "path": "ai/workers-ai", "values": [value(u["totalNeurons"], suffix="neurons")]}
+                     for m, u in sorted(models.items(), key=lambda kv: (-kv[1]["totalNeurons"], kv[0]))],
+            "meters": [meter("neurons", today, AI_DAILY, 0.011, 1e3, daily=True, over=over, free=(AI_DAILY, "day"))]}
+
+
+CONTAINERS_QUERY = account_query("""
+    usage: containersUsageAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { applicationId } sum { cpuTimeSec allocatedMemory allocatedDisk txBytes } }""")
+
+
+def build_containers(data, names, ctx):
+    usage = by(data["usage"], "applicationId", "cpuTimeSec", "allocatedMemory", "allocatedDisk", "txBytes")
+    known = {x.get("id"): x.get("name") for x in names}
+    rows = []
+    for key in set(known) | set(usage):
+        used = usage.get(key, {"cpuTimeSec": 0, "allocatedMemory": 0})
+        rows.append({"name": text(known.get(key) or key), "path": "workers/containers",
+                     "values": [value(used["cpuTimeSec"] * 1000, "ms", "CPU"),
+                                value(used["allocatedMemory"] / GIB / 3600, suffix="GiB-h")]})
+    return {
+        "headline": [value(total(usage, "cpuTimeSec") * 1000, "ms", "CPU")] if usage else [],
+        "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])),
+        "meters": [meter("CPU time", total(usage, "cpuTimeSec") * 1000, 375 * 60e3, 0.00002, 1e3, "ms"),
+                   meter("memory GiB-h", total(usage, "allocatedMemory") / GIB / 3600, 25, 0.0000025 * 3600),
+                   meter("disk GB-h", total(usage, "allocatedDisk") / GB / 3600, 200, 0.00000007 * 3600)],
+        "note": "Network egress from containers isn't priced here." if total(usage, "txBytes") else "",
+    }
+
+
+BUILDS_QUERY = account_query("""
+    usage: workersBuildsBuildMinutesAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { date } sum { buildMinutes } }""")
+
+
+def build_builds(data, names, ctx):
+    minutes = sum(r["sum"].get("buildMinutes") or 0 for r in data["usage"])
+    return {"headline": [value(minutes * 60e3, "ms")], "rows": [],
+            "meters": [meter("build time", minutes * 60e3, 6000 * 60e3, 0.005, 60e3, "ms", free=(3000 * 60e3, "month"))]}
+
+
+DOMAINS_QUERY = """query ($d: Date!, $zones: [string!]) { viewer { zones(filter: {zoneTag_in: $zones}) {
+    zoneTag days: httpRequests1dGroups(limit: 40, filter: {date_geq: $d}) {
+      sum { requests cachedRequests bytes responseStatusMap { edgeResponseStatus requests } } } } } }"""
+
+
+def build_domains(data, names, ctx):
+    traffic, rows = {z["zoneTag"]: z["days"] for z in data}, []
+    for zone in names:
+        days = [d["sum"] for d in traffic.get(zone.get("id"), [])]
+        requests, cached, sent = (sum(d.get(k) or 0 for d in days) for k in ("requests", "cachedRequests", "bytes"))
+        failed = sum(s["requests"] for d in days for s in d.get("responseStatusMap") or [] if s["edgeResponseStatus"] >= 500)
+        rows.append({"name": text(zone.get("name")), "errors": failed, "path": text(zone.get("name")),
+                     "values": [value(requests), value(100 * cached / requests if requests else 0, "percent", "cached"),
+                                value(sent, "bytes")]})
+    return {"headline": [value(sum(r["values"][0]["n"] for r in rows), suffix="requests")],
+            "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])), "meters": [],
+            "note": "Only the first %d domains are counted." % len(names) if len(names) >= ZONES[1] * ZONES[2] else ""}
+
+
+# A list of names: (cf command, page size, most pages). Zones come from every
+# account the login can see unless told otherwise, so "ACCOUNT" is filled in.
+ZONES = (("zones", "list", "--account-id", "ACCOUNT"), 50, 2)
+
+# key, title, query, build, list for names, spend policy id
+PRODUCTS = [
+    ("workers", "Workers", WORKERS_QUERY, build_workers, (("pages", "list"), 10, 5), "workers"),
+    ("r2", "R2", R2_QUERY, build_r2, (("r2", "buckets", "list"), 1000, 1), None),
+    ("d1", "D1", D1_QUERY, build_d1, (("d1", "list"), 1000, 1), None),
+    ("kv", "KV", KV_QUERY, build_kv, (("kv", "namespaces", "list"), 1000, 1), None),
+    ("objects", "Durable Objects", OBJECTS_QUERY, build_objects, (("durable-objects", "namespaces", "list"), 100, 5), "durable_objects"),
+    ("queues", "Queues", QUEUES_QUERY, build_queues, (("queues", "list"), 100, 5), None),
+    ("ai", "Workers AI", AI_QUERY, build_ai, None, None),
+    ("containers", "Containers", CONTAINERS_QUERY, build_containers, (("containers", "applications", "list"), 0, 1), None),
+    ("builds", "Builds", BUILDS_QUERY, build_builds, None, None),
+    ("domains", "Domains", DOMAINS_QUERY, build_domains, ZONES, None),
+]
+# Products whose Free limits are per day, so Free accounts need today's usage too.
+DAILY = {"workers", "d1", "kv", "objects", "queues"}
+
+
+# ---- Putting the report together.
+
+def when(text_date):
+    try:
+        found = datetime.fromisoformat(str(text_date).replace("Z", "+00:00"))
+        return found if found.tzinfo else found.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def rate_plan(subscription):
+    return subscription.get("rate_plan") or {}
+
+
+def find_plan(subscriptions, policies):
+    """paid, free, enterprise or unknown. subscriptions is None if they can't be read."""
+    if subscriptions is None:
+        return "paid" if policies else "unknown"  # spend policies are for paid accounts
+    active = [s for s in subscriptions if str(s.get("state")).lower() not in ("cancelled", "canceled", "expired", "failed")]
+    if any(rate_plan(s).get("id") == "workers_paid" and not rate_plan(s).get("is_contract") for s in active):
+        return "paid"  # even if a domain on the account has its own contract
+    if any(rate_plan(s).get("is_contract") or "enterprise" in str(rate_plan(s).get("id")).lower() for s in active):
+        return "enterprise"
+    return "free"
+
+
+def monthly_fees(subscriptions):
+    return sum(s["price"] for s in subscriptions or [] if isinstance(s.get("price"), (int, float))
+               and s.get("frequency") == "monthly" and s.get("currency", "USD") == "USD" and s.get("state") == "Paid")
+
+
+def period(subscriptions, policies, now):
+    """The billing period from the subscriptions or spend policies, else the calendar month."""
+    ordered = sorted(subscriptions or [], key=lambda s: rate_plan(s).get("id") != "workers_paid")
+    known = [(p.get("current_state") or {}, "billing_period_") for p in policies] + [(s, "current_period_") for s in ordered
+             if rate_plan(s).get("scope") == "account" and s.get("frequency") == "monthly"]
+    for found, prefix in known:
+        start, end = when(found.get(prefix + "start")), when(found.get(prefix + "end"))
+        if start and end and start <= now < end and end - start <= LONGEST_PERIOD:
+            return start, end, True
+    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return start, start + timedelta(days=calendar.monthrange(now.year, now.month)[1]), False
+
+
+def section(key, title, built, ctx, today=None):
+    """Finish one product: shares, estimates, alerts; None if there's nothing of it.
+    today: the same product built from today's usage alone, for Free's daily limits."""
+    meters, estimate, projected, alerts = [], 0.0, 0.0, list(built.get("alerts", []))
+    so_far = {m["name"]: m["used"] for m in today["meters"]} if today else {}
+    for m in built["meters"]:
+        used, included, daily, billed = m["used"], m["included"], m["daily"], True
+        if ctx.plan == "free" and m["free"] is not None:
+            billed = False
+            if m["free"] is False:
+                continue
+            included, window = m["free"]
+            if window == "day" and not daily:
+                used, daily = so_far.get(m["name"], 0), True
+        elif ctx.plan not in ("free", "paid"):
+            included, billed = 0, False
+
+        ahead = used if m["level"] else used / (ctx.day_elapsed if daily else ctx.elapsed)
+        spent = later = 0.0
+        if billed and m["over"] is not None:
+            spent = m["over"] / m["per"] * m["price"]
+            later = spent / ctx.elapsed
+        elif billed:
+            spent, later = cost(m, used), cost(m, ahead)
+        estimate += spent
+        projected += later
+        share = used / included if included else None
+        if share is not None and share >= NEAR:
+            alerts.append("%s %s at %d%% of %s" % (title, m["name"], round(share * 100),
+                          ("today's " if daily else "the ") + ("free limit" if not billed else "included amount")))
+        if used > 0:
+            meters.append({"name": m["name"], "used": used, "included": included or None, "unit": m["unit"], "today": daily,
+                           "share": share, "projectedShare": ahead / included if included else None, "cost": spent})
+    if not built["rows"] and not meters:
+        return None
+    rows = [{"detail": "", "errors": 0, **r, "path": r["path"] if len(r["path"]) <= 200 else ""} for r in built["rows"]]
+    return {"key": key, "title": title, "error": "", "headline": built["headline"], "rows": rows[:SHOWN],
+            "more": max(0, len(rows) - SHOWN), "errors": sum(r["errors"] for r in rows),
+            "meters": sorted(meters, key=lambda m: -(m["projectedShare"] or 0)), "note": built.get("note", ""),
+            "alerts": alerts, "estimate": estimate, "projected": projected}
+
+
+def build(account, results, policies, now, subscriptions=None, plan="auto", accounts=()):
+    """results: per product key, (data, names, today's data or None) or the Failure that stopped it."""
+    start, end, exact = period(subscriptions, policies, now)
+    plan = find_plan(subscriptions, policies) if plan == "auto" else plan
+    since = [when(s.get("created_date")) for s in subscriptions or [] if rate_plan(s).get("id") == "r2_paid"]
+    ctx = Context(now, start, end, plan, since[0].date() if since and since[0] else None)
+    empty = {"workers": [], "hours": [], "pages": [], "pageHours": []}
+    sections, chart = [], build_workers(empty, [], ctx)["chart"]
+    spend, measured = {}, []
+    projected, truncated = 0.0, False
+    for key, title, _, builder, _, policy_id in PRODUCTS:
+        result = results[key]
+        try:
+            if isinstance(result, Failure):
+                raise result
+            data, names, today = result
+            built = builder(data, names, ctx)
+            done = section(key, title, built, ctx, builder(today, [], ctx) if today else None)
+            chart = built.get("chart", chart)
+            if isinstance(data, dict):
+                truncated = truncated or any(len(rows) >= ROWS for rows in data.values())
+        except Exception as e:  # one product's trouble stays in its own section
+            message = e.message if isinstance(e, Failure) else "Unexpected Cloudflare response (%s)" % type(e).__name__
+            done = {"key": key, "title": title, "error": message[:200] or "Couldn't read this", "headline": [], "rows": [],
+                    "more": 0, "errors": 0, "meters": [], "note": "", "alerts": [], "estimate": 0.0, "projected": 0.0}
+        if done is None:
+            continue
+        spent = done["estimate"]
+        for policy in policies:
+            balance = (policy.get("current_state") or {}).get("balance_cents")
+            if policy_id is None or policy.get("product_id") != policy_id or balance is None:
+                continue
+            spent = balance / 100  # Cloudflare's own balance beats an estimate
+            if title not in measured:
+                measured.append(title)
+            limit = (policy.get("threshold_cents") or 0) / 100
+            if policy.get("enabled") and limit and spent >= NEAR * limit:
+                done["alerts"].append("%s spend is $%.2f of your $%.2f %s" % (
+                    title, spent, limit, "limit" if policy.get("action") == "usage_block" else "alert"))
+        spend[title] = done["spend"] = spent
+        projected += max(done.pop("projected"), spent)
+        del done["estimate"]
+        sections.append(done)
+
+    limits = [{"name": s["title"] + " " + m["name"], "share": m["share"], "today": m["today"]}
+              for s in sections for m in s["meters"] if m["share"] is not None]
+    return {
+        "status": "ok", "account": account, "accounts": list(accounts), "plan": plan,
+        "priced": plan in ("free", "paid"), "fees": monthly_fees(subscriptions),
+        "closest": max(limits, key=lambda x: x["share"], default=None), "updated": now.astimezone().strftime("%H:%M"),
+        "period": {"start": start.date().isoformat(), "end": end.date().isoformat(), "exact": exact or plan == "free",
+                   "daysLeft": (end.date() - now.date()).days},
+        "spend": {"total": sum(spend.values()), "projected": projected, "measured": measured,
+                  "partial": any(s["error"] for s in sections)},
+        "alerts": [a for s in sections for a in s["alerts"]][:4],
+        "sections": sections, "truncated": truncated, **chart,
+    }
+
+
+def choose_account(wanted, accounts):
+    """Only choose automatically when no account was explicitly requested."""
+    ids = [a["id"] for a in accounts]
+    pick = wanted or os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+    if pick:
+        if not ACCOUNT_ID.fullmatch(pick) or (ids and pick not in ids):
+            raise Failure("error", "Selected account unavailable. Check the account ID or select another account.")
+        return pick
+    if not ids:
+        raise Failure("error", "No Cloudflare account found for this login")
+    return ids[0]
+
+
+def readable(future):
+    """A billing list, or None if this login may not read it. Offline still stops
+    everything: a guess at the plan or period would show wrong numbers."""
+    try:
+        return future.result()
+    except Failure as e:
+        if e.status != "error":
+            raise
+        return None
+
+
+def fetch_zones(query, names, start):
+    # A cached list bypasses CLI pagination. Bound its request count too.
+    if len(names) > ZONES[1] * ZONES[2] or any(
+            not isinstance(z.get("id"), str) or not ACCOUNT_ID.fullmatch(z["id"]) for z in names):
+        raise Failure("error", "Invalid zone list")
+    zones = [z["id"] for z in names]
+    found = []
+    for i in range(0, len(zones), ZONES_PER_QUERY):
+        found += graphql(query, {"d": start, "zones": zones[i:i + ZONES_PER_QUERY]})["zones"]
+    return found
+
+
+def fetch_account(query, variables):
+    found = graphql(query, variables)["accounts"]
+    if not found:
+        raise Failure("error", "No analytics for this account")
+    return found[0]
+
+
+def collect(options, seen):
+    """seen: gets the accounts as soon as they're known, so a failure can still list them."""
+    now = datetime.now(timezone.utc)
+    Login.executable = cloudflare_cli(options.profile)
+    Login.profile = options.profile
+    # Alone and first: this is the call that refreshes an expired login, and two
+    # cf processes spending the same refresh token at once could sign you out.
+    who = cf("auth", "whoami")
+    if not who.get("authenticated") or who.get("tokenValid") is False:
+        raise Failure("signed-out")
+    Login.source = str(who.get("authSource") or "")
+    accounts = who.get("accounts") or []
+    if not accounts:  # an API token; it may not be allowed to list them either
+        try:
+            accounts = listing_pages(("accounts", "list"), 50, 2)
+        except Failure as e:
+            if e.status != "error":
+                raise
+    for a in accounts:
+        if isinstance(a, dict) and isinstance(a.get("id"), str) and ACCOUNT_ID.fullmatch(a["id"]):
+            seen.append({"id": a["id"], "name": text(a.get("name") or a["id"])})
+            if len(seen) == MAX_ACCOUNTS:
+                break
+    account = Login.account = choose_account(options.account, seen)
+
+    cache = load_cache()
+    # cf starts a whole Node process per call, so only a few at a time.
+    with ThreadPoolExecutor(3) as cli, ThreadPoolExecutor(len(PRODUCTS)) as web:
+        policies = cli.submit(listing, "billing", "spend-policies", "list")
+        subscriptions = cli.submit(listing, "accounts", "subscriptions", "get")
+        lists = {}
+        for key, _, _, _, source, _ in PRODUCTS:
+            if source:
+                args = tuple(account if a == "ACCOUNT" else a for a in source[0])
+                lists[key] = cli.submit(named, cache, account, key, (args, *source[1:]), now)
+        policies, subscriptions = readable(policies) or [], readable(subscriptions)
+        plan = find_plan(subscriptions, policies) if options.plan == "auto" else options.plan
+        start, _, _ = period(subscriptions, policies, now)
+        hour = now.replace(minute=0, second=0, microsecond=0)
+        common = {"a": account, "d": start.date().isoformat(), "t": stamp(start),
+                  "day": stamp(hour - timedelta(hours=23)), "recent": stamp(hour - timedelta(hours=1))}
+        midnight = {**common, "d": now.date().isoformat(), "t": stamp(hour.replace(hour=0))}
+
+        def fetch(key, query):
+            names = lists[key].result() if key in lists else []
+            try:
+                if key == "domains":
+                    return fetch_zones(query, names, common["d"]), names, None
+                today = fetch_account(query, midnight) if plan == "free" and key in DAILY else None
+                return fetch_account(query, common), names, today
+            except Failure as e:
+                return e
+            except Exception as e:  # an odd answer about one product isn't about the others
+                return Failure("error", "Unexpected Cloudflare response (%s)" % type(e).__name__)
+
+        jobs = {key: web.submit(fetch, key, query) for key, _, query, _, _, _ in PRODUCTS}
+        results = {key: job.result() for key, job in jobs.items()}
+    failures = [r for r in results.values() if isinstance(r, Failure)]
+    for failure in failures:
+        if failure.status == "signed-out":
+            raise failure
+    save_cache(cache)
+    # Mostly down is a connection problem, not ten separate ones.
+    if isinstance(results["workers"], Failure) and len(failures) > len(results) / 2:
+        raise results["workers"]
+    return build(account, results, policies, now, subscriptions, plan, seen)
+
+
+def parse_options(args):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--account", default="")
+    parser.add_argument("--profile", default="")
+    parser.add_argument("--plan", default="auto")
+    parser.add_argument("--login", action="store_true")
+    parser.add_argument("--show-state", action="store_true")
+    parser.add_argument("--save-open")
+    options = parser.parse_args(args)
+    if options.plan not in ("free", "paid", "enterprise"):
+        options.plan = "auto"
+    return options
+
+
+# ---- The panel's own files.
+
+def omarchy_state(*parts):
+    return os.path.join(os.path.expanduser("~"), ".local", "state", "omarchy", *parts)
+
+
+def open_path():
+    return omarchy_state("aevv.cloudflare-spend.json")
+
+
+def show_state():
+    """The theme's named colours, and which products are open (None if never saved)."""
+    palette, opened = {}, None
+    try:
+        # Often a link, as Omarchy keeps the links of a theme it copies. Only colours are taken from it.
+        for line in read_file(omarchy_state("current", "theme", "colors.toml"), 65536, linked=True).splitlines():
+            found = re.match(r'\s*([a-z_]{1,40})\s*=\s*"(#[0-9a-fA-F]{6})"', line)
+            if found:
+                palette[found.group(1)] = found.group(2)
+    except (OSError, ValueError):
+        pass
+    try:
+        saved = json.loads(read_file(open_path(), 65536))
+        if isinstance(saved, dict):
+            opened = {p[0]: saved.get(p[0]) is True for p in PRODUCTS}
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {"palette": palette, "open": opened}
+
+
+def save_open(keys):
+    wanted = keys.split(",")
+    try:
+        write_file(open_path(), json.dumps({p[0]: p[0] in wanted for p in PRODUCTS}) + "\n")
+    except OSError:
+        pass  # they open as before next time
+
+
+# ---- Running.
+
+said_it = threading.Lock()
+
+
+def say(report):
+    """Print the report, once, whoever gets here first."""
+    if not said_it.acquire(blocking=False):
+        return False
+    try:
+        content = json.dumps(report, allow_nan=False)
+    except ValueError:
+        content = ""
+    if not content or len(content) > MAX_REPORT:
+        content = json.dumps({"status": "error", "message": "Cloudflare's figures made no sense this time"})
+    sys.stdout.write(content)
+    sys.stdout.flush()
+    return True
+
+
+def stop_everything():
+    closing.set()
+    for child in list(children):
+        stop(child)
+
+
+def give_up():
+    if say({"status": "offline", "message": "Cloudflare took too long to answer"}):
+        stop_everything()
+        os._exit(0)
+
+
+def terminated(*_):
+    stop_everything()
+    os._exit(1)
+
+
+def main(args):
+    options = parse_options(args)
+    if options.login:
+        return login(options.profile)
+    if options.show_state:
+        return say(show_state())
+    if options.save_open is not None:
+        return save_open(options.save_open)
+    signal.signal(signal.SIGTERM, terminated)
+    watchdog = threading.Timer(DEADLINE, give_up)
+    watchdog.daemon = True
+    watchdog.start()
+    seen = []
+    try:
+        report = collect(options, seen)
+    except Failure as e:
+        report = {"status": e.status, "message": e.message, "accounts": seen}
+    except Exception as e:  # a changed API shape should reach the panel, not vanish
+        report = {"status": "error", "message": clean("Unexpected Cloudflare response (%s)" % type(e).__name__, 300), "accounts": seen}
+    say(report)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

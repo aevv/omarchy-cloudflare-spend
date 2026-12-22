@@ -1,0 +1,13 @@
+#!/bin/bash
+# Copies the plugin into Omarchy (which doesn't allow symlinked plugin files).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=~/.config/omarchy/plugins/aevv.cloudflare-spend
+omarchy plugin validate .
+if [[ -L "$dest" ]]; then
+  echo "Refusing to install through a linked plugin directory" >&2
+  exit 1
+fi
+mkdir -p "$dest"
+cp --remove-destination {manifest.json,collect,Format.js,Service.qml,BarWidget.qml,Panel.qml} "$dest/"
+echo "Installed to $dest"

@@ -1,0 +1,58 @@
+#!/bin/bash
+# tests/look <report.json> <out.png> [open,sections] [cursor]
+# Draws the panel from a saved report in its own process and saves a picture,
+# without touching the running shell. (The shell only rereads QML on restart.)
+set -euo pipefail
+report=$(realpath "$1") out=$(realpath -m "$2") open=${3-workers} cursor=${4--1}
+src=$(realpath "$(dirname "$0")/..")
+shell=${OMARCHY_PATH:-/usr/share/omarchy}/shell
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/config/plugin"
+for item in "$shell"/*; do [[ $(basename "$item") == shell.qml ]] || ln -s "$item" "$work/config/"; done
+cp "$src"/{Format.js,Service.qml} "$work/config/plugin/"
+sed 's/^  KeyboardPanel {/  TestPanel {/' "$src/Panel.qml" > "$work/config/plugin/Panel.qml"
+# The saved report stands in for the collector, and open sections aren't saved.
+printf '#!/bin/bash\ncase $1 in --save-open*|--show-state) echo "{}" ;; *) cat %q ;; esac\n' "$report" > "$work/config/plugin/collect"; chmod +x "$work/config/plugin/collect"
+cat > "$work/config/plugin/TestPanel.qml" <<'QML'
+import QtQuick
+Item {
+  property var anchorItem; property var owner; property var bar; property bool open; property bool centerOnBar
+  property var focusTarget; property real contentWidth; property real contentHeight
+  property Component content
+  readonly property var loadedContent: loader.item
+  readonly property real loadedContentHeight: loader.item ? loader.item.implicitHeight : 0
+  function fittedContentWidth(w) { return w }
+  function fittedContentHeight(h) { return h }
+  width: contentWidth; height: contentHeight
+  Loader { id: loader; anchors.fill: parent; sourceComponent: parent.content }
+}
+QML
+export LOOK_OPEN="$open" LOOK_CURSOR="$cursor" LOOK_OUT="$out"
+cat > "$work/config/shell.qml" <<"QML"
+import QtQuick
+import Quickshell
+import qs.Commons
+import "plugin" as P
+ShellRoot {
+  P.Service { id: service; configured: true }
+  FloatingWindow {
+    implicitWidth: 500; implicitHeight: 300; color: "transparent"
+    Rectangle {
+      id: frame
+      width: panel.item ? panel.item.children[0].width + 32 : 1
+      height: panel.item ? panel.item.children[0].height + 32 : 1
+      color: "#1e1e2e"
+      Loader { id: panel; x: 16; y: 16; source: "plugin/Panel.qml"; onLoaded: item.service = service }
+    }
+  }
+  Timer {
+    interval: 1500; running: true
+    onTriggered: {
+      var open = {}; Quickshell.env("LOOK_OPEN").split(",").forEach(function(k) { open[k] = true })
+      service.openSections = open; panel.item.cursor = Number(Quickshell.env("LOOK_CURSOR")); shoot.start()
+    }
+  }
+  Timer { id: shoot; interval: 700; onTriggered: frame.grabToImage(function(r) { r.saveToFile(Quickshell.env("LOOK_OUT")); Qt.quit() }, Qt.size(frame.width * 2, frame.height * 2)) }
+}
+QML
+timeout 20 quickshell -p "$work/config" 2>&1 | grep -E "ERROR|WARN|Error|error" | grep -v "outside of the config" || true
