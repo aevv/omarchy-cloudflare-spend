@@ -264,7 +264,7 @@ class Tests(unittest.TestCase):
             asked.append(args)
             if args[1] == "whoami":
                 return {"authenticated": True, "accounts": [{"id": "a" * 32, "name": "A"}],
-                        "authSource": "Encrypted file (/h/default.enc) with key in Linux secret-tool (service=cloudflare, account=default)"}
+                        "authSource": "OAuth token from /h/.config/cloudflare/config/default.enc"}
             if args[:2] == ("zones", "list"):
                 return [{"id": "f" * 32, "name": "a.net"}]
             if args[0] == "sql":
@@ -317,8 +317,9 @@ class Tests(unittest.TestCase):
         self.assertEqual([(s["key"], s["denied"]) for s in r["sections"]], [("queues", True)])
 
     def test_which_logins_are_in_the_keyring(self):
-        for source, answer in (("Encrypted file (/h/default.enc) with key in macOS Keychain", True), ("/h/.config/cloudflare/config/default.json", False),
-                               ("CLOUDFLARE_API_TOKEN", False), ("", False)):
+        for source, answer in (("OAuth token from /h/.config/cloudflare/config/default.enc", True), ("OAuth token from /h/a b/work.enc", True),
+                               ("OAuth token from /h/.config/cloudflare/config/default.json", False),
+                               ("CLOUDFLARE_API_TOKEN environment variable", False), ("none", False), ("", False)):
             self.assertEqual(c.in_keyring(source), answer)
 
     def test_free_plan_uses_todays_limits_and_costs_nothing(self):

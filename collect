@@ -242,9 +242,10 @@ def login(profile):
 
 
 def in_keyring(source):
-    """Whether cf keeps this login encrypted, with its key in the system keyring.
+    """Whether cf keeps this login encrypted, with its key in the system keyring:
+    "OAuth token from /home/me/.config/cloudflare/config/default.enc", or .json if not.
     That is cf's to read, so then every query goes through cf itself (see SQL)."""
-    return source.startswith("Encrypted file ")
+    return bool(re.search(r"from /.+\.enc$", source))
 
 
 def cf(*args):
