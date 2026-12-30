@@ -762,6 +762,14 @@ Panel {
 
           PanelSeparator { visible: root.sections.length > 0; width: parent.width; foreground: root.fg }
 
+          Caption {
+            visible: root.showReport && root.report.daysMissing === true
+            width: parent.width
+            wrapMode: Text.Wrap
+            font.letterSpacing: 0
+            text: "Usage and estimated spend may be too low. With a login in the system keyring, cf leaves out the older days of this billing period."
+          }
+
           // ---- Products. Counted, not listed, so a refresh updates the rows in
           // place instead of rebuilding them and losing the scroll position.
           Column {

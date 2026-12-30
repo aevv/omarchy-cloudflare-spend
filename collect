@@ -827,7 +827,10 @@ TRAFFIC = ("workers", "domains")
 # ---- The same data by way of `cf sql query`, for logins only cf can read. It has
 # no Builds, and nothing to price Containers by; R2 and Durable Objects lack parts.
 
-SQL_REACH = timedelta(days=32) - timedelta(hours=1)  # how far back it can look, with some room
+SQL_REACH = timedelta(days=32) - timedelta(hours=1)  # how far back it can be asked, with some room
+# How far back it has everything. Older days are left out without a word, from a different
+# day for each dataset: on 2026-12-30, D1 went back 14 days, Workers and domains 18.
+SQL_SURE = timedelta(days=13)
 SQL_MISSING = {"containers", "builds"}
 # Left out if it fails: on 2026-12-22 every query of KV storage got a 503.
 SQL_OPTIONAL = {("kv", "stored")}
@@ -1027,7 +1030,7 @@ def build(account, results, policies, now, subscriptions=None, plan="auto", acco
     ctx = Context(now, start, end, plan, since[0].date() if since and since[0] else None)
     sections, charts, plans = [], {}, plan_fees(subscriptions)
     spend, measured = {}, []
-    projected, truncated = 0.0, keyring and now - start > SQL_REACH
+    projected, truncated = 0.0, False
     for key, title, _, builder, _, policy_id in PRODUCTS:
         if key not in results:
             continue
@@ -1080,7 +1083,7 @@ def build(account, results, policies, now, subscriptions=None, plan="auto", acco
         "spend": {"total": sum(spend.values()), "projected": projected, "measured": measured,
                   "partial": any(s["error"] for s in sections)},
         "alerts": [a for s in sections for a in s["alerts"]][:4],
-        "sections": sections, "truncated": truncated, **chart,
+        "sections": sections, "truncated": truncated, "daysMissing": keyring and now - start > SQL_SURE, **chart,
     }
 
 

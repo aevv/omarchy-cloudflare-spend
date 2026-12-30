@@ -57,7 +57,7 @@ Middle-click the widget to refresh. In the panel, the arrow keys move between pr
 
 `cf` decides how your login is stored, and this plugin doesn't change that.
 
-- **In the system keyring**, `cf`'s default where one is available: the plugin never sees your token. Every query goes through `cf sql query`, which can't read Builds or Containers, R2 reads and writes separately, Durable Objects active time, rows and storage, or how much domain traffic was cached. The panel points out the main gaps.
+- **In the system keyring**, `cf`'s default where one is available: the plugin never sees your token. Every query goes through `cf sql query`, which can't read Builds or Containers, R2 reads and writes separately, Durable Objects active time, rows and storage, or how much domain traffic was cached. It also leaves out older days, for some products after about two weeks, so later in a billing period usage and estimated spend can be too low. The panel says when that may be so, and points out the other main gaps.
 - **In `cf`'s own login file, or as `CLOUDFLARE_API_TOKEN`**: everything listed above. The plugin reads the token to query Cloudflare's GraphQL Analytics API, which `cf` has no command for.
 
 ## How the figures work

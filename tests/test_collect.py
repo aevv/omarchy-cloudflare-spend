@@ -316,6 +316,13 @@ class Tests(unittest.TestCase):
         r, _ = self.through_sql({"events.queuesMessages": c.Denied()})
         self.assertEqual([(s["key"], s["denied"]) for s in r["sections"]], [("queues", True)])
 
+    def test_warns_when_the_period_is_older_than_cf_sql_can_be_trusted_with(self):
+        now = datetime(2026, 12, 30, 12, tzinfo=timezone.utc)
+        for first, keyring, answer in ((8, True, True), (18, True, False), (8, False, False)):
+            with mock.patch.object(c, "period", lambda *_: (datetime(2026, 12, first, tzinfo=timezone.utc), datetime(2027, 1, 8, tzinfo=timezone.utc), True)):
+                r = c.build("a" * 32, {}, [], now, PAID, keyring=keyring)
+            self.assertEqual((r["daysMissing"], r["truncated"]), (answer, False))
+
     def test_which_logins_are_in_the_keyring(self):
         for source, answer in (("OAuth token from /h/.config/cloudflare/config/default.enc", True), ("OAuth token from /h/a b/work.enc", True),
                                ("OAuth token from /h/.config/cloudflare/config/default.json", False),
