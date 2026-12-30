@@ -762,12 +762,40 @@ Panel {
 
           PanelSeparator { visible: root.sections.length > 0; width: parent.width; foreground: root.fg }
 
-          Caption {
-            visible: root.showReport && root.report.daysMissing === true
+          // ---- What a login in the system keyring can't show; the details are in the tooltip.
+          Item {
+            visible: root.showReport && root.report.keyring === true
             width: parent.width
-            wrapMode: Text.Wrap
-            font.letterSpacing: 0
-            text: "Usage and estimated spend may be too low. With a login in the system keyring, cf leaves out the older days of this billing period."
+            height: keyringHint.height
+            Row {
+              id: keyringHint
+              spacing: Style.space(6)
+              Label {
+                anchors.verticalCenter: parent.verticalCenter
+                text: String.fromCodePoint(0xF02FD) // nf-md-information_outline
+                color: root.dim
+                font.pixelSize: Style.font.bodySmall
+              }
+              Label {
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.report && root.report.daysMissing ? "Some usage is missing, so totals may be low" : "Some usage can't be read"
+                color: root.dim
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+            MouseArea {
+              id: keyringMouse
+              anchors.fill: keyringHint
+              hoverEnabled: true
+              acceptedButtons: Qt.NoButton
+            }
+            PanelToolTip {
+              visible: keyringMouse.containsMouse
+              x: 0
+              y: keyringHint.height + Style.space(6)
+              width: Math.min(implicitWidth, Style.space(400))
+              text: Format.keyringHelp(root.service ? root.service.profile : "")
+            }
           }
 
           // ---- Products. Counted, not listed, so a refresh updates the rows in
@@ -781,31 +809,6 @@ Panel {
               id: products
               model: root.sections.length
               ProductSection {}
-            }
-          }
-
-          Caption {
-            visible: root.showReport && text !== ""
-            width: parent.width
-            wrapMode: Text.Wrap
-            font.letterSpacing: 0
-            text: {
-              if (!root.report) return ""
-              var measured = root.report.spend.measured
-              var metered = Format.metered(root.report)
-              // Workers Free says nothing about an account that doesn't use them.
-              var plan = metered || root.report.plan !== "free" ? Format.planName(root.report.plan) + ". " : ""
-              var gaps = (root.report.keyring ? " Your login is in the system keyring, so Builds, Containers, Vectorize, Browser Run, Images, Pipelines, Stream, Email Sending and Analytics Engine can't be read, nor can some of R2 and Durable Objects." : "")
-                + (root.report.spend.partial ? " Some products couldn't be read." : "")
-                + (root.report.truncated ? " Some usage was cut off, so totals are low." : "")
-                + (root.report.period.exact ? "" : " Billing dates unknown, so this is the calendar month.")
-              if (root.report.plan === "unknown")
-                return plan + "This login can't read the account's subscriptions, so no prices are shown. Set the plan in the widget's settings." + gaps
-              if (!root.report.priced) return plan + "Contract prices aren't public, so this shows usage only." + gaps
-              if (!metered) return plan + (root.sections.length ? "Traffic to your domains isn't billed by usage." : "") + gaps
-              if (root.focusOn === "limit") return plan + "Daily limits reset at 00:00 UTC. Going over one stops that product rather than costing money." + gaps
-              return plan + (measured.length ? measured.join(" and ") + " spend is Cloudflare's own figure; the rest is" : "All spend is")
-                + " estimated from usage and list prices. Leaves out plan fees and products not listed." + gaps
             }
           }
         }

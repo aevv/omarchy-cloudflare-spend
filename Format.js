@@ -48,10 +48,14 @@ function plural(n, word) {
   return count(n) + " " + word + (n === 1 ? "" : "s")
 }
 
-var PLANS = { free: "Workers Free", paid: "Workers Paid", enterprise: "Contract", unknown: "Plan unknown" }
-
-function planName(plan) {
-  return PLANS[plan] || PLANS.unknown
+// Why a login in the system keyring shows less, and how to sign in without it.
+function keyringHelp(profile) {
+  // Only login has the option, but it is remembered for every profile signed in after.
+  var named = profile && profile !== "default" ? "\ncf auth create " + profile : ""
+  return "Your Cloudflare login is in the system keyring, where only cf can read it. That leaves out older days of the "
+    + "billing period, and products such as Builds, Containers and Analytics Engine.\n\n"
+    + "To see everything, sign in again with:\ncf auth login --force --no-use-keyring" + named + "\n\n"
+    + "This keeps the login in a file on this computer, without encryption."
 }
 
 // What matters most on this account: spend, how close a free account is to a
@@ -73,11 +77,6 @@ function fees(report) {
     var sum = plans.reduce(function(n, p) { return n + p.price }, 0)
     return money(sum) + " a " + every + " for " + names.join(", ")
   }).filter(function(line) { return line })
-}
-
-// Whether anything here is billed by usage; traffic to domains isn't.
-function metered(report) {
-  return report.sections.some(function(s) { return s.key !== "domains" })
 }
 
 // The bar's small chart, as shares of its busiest moment: Worker requests per

@@ -1,7 +1,7 @@
 // node tests/test_format.js
 const fs = require("fs"), path = require("path"), assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "../Format.js"), "utf8").replace(".pragma library", "")
-const f = new Function(src + "; return { count, bytes, duration, percent, value, dashboardUrl, keepLastGood, refreshSeconds, barAmount, usage, loginCommand, focus, fees, spark, metered }")()
+const f = new Function(src + "; return { count, bytes, duration, percent, value, dashboardUrl, keepLastGood, refreshSeconds, barAmount, usage, loginCommand, focus, fees, spark, keyringHelp }")()
 
 assert.deepEqual([f.count(999960), f.count(1947303), f.count(25e9), f.count(10e6)], ["1M", "1.9M", "25B", "10M"])
 assert.deepEqual([f.duration(3444961), f.duration(541), f.duration(30e6), f.duration(0)], ["57m", "<1s", "8.3h", "0s"])
@@ -44,7 +44,9 @@ assert.deepEqual(f.fees({ plans: [fee("Pro Plan", 50, 2), fee("Workers Paid", 5)
 assert.deepEqual([f.fees({ plans: "abcde".split("").map(n => fee(n, 1)) }), f.fees({ plans: [] })], [["$5.00 a month for a, b, c, 2 more"], []])
 assert.deepEqual(f.spark({ hours: [{ requests: 2 }, { requests: 4 }], days: [] }), [0.5, 1])
 assert.deepEqual(f.spark({ hours: [], days: [{ requests: 3 }, { requests: 0 }, { requests: 0, future: true }] }), [1, 0])
-assert.deepEqual([f.spark({ hours: [], days: [] }), f.metered({ sections: [{ key: "domains" }] }), f.metered({ sections: [{ key: "r2" }] })], [[], false, true])
+assert.deepEqual(f.spark({ hours: [], days: [] }), [])
+assert.deepEqual(["", "default", "work"].map(p => f.keyringHelp(p).split("\n").filter(l => l.startsWith("cf "))),
+  [["cf auth login --force --no-use-keyring"], ["cf auth login --force --no-use-keyring"], ["cf auth login --force --no-use-keyring", "cf auth create work"]])
 const m = { used: 5000, included: 1e4, unit: "count", today: true, share: 0.5, cost: 0 }
 assert.equal(f.usage(m), "5k of 10k today · 50%")
 assert.equal(f.usage({ ...m, today: false, share: null, included: null, cost: 0.9 }), "5k · $0.90")
