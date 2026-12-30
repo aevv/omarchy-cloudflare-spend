@@ -9,7 +9,8 @@ This is an independent plugin. It isn't affiliated with or endorsed by Cloudflar
 ## What it shows
 
 - Spend so far this period and a projection to the end of it. On Workers Free, how close you are to a daily limit instead. On contracts, usage only, as those prices aren't public.
-- Usage against the included amounts for Workers and Pages Functions, R2, D1, KV, Durable Objects, Queues, Workers AI, Containers and Builds, plus traffic for your domains.
+- Usage against the included amounts for Workers and Pages Functions, R2, D1, KV, Durable Objects, Queues, Workers AI, Vectorize, Browser Run, Stream, Realtime, Email Sending, Containers and Builds, plus traffic for your domains.
+- Usage alone for Hyperdrive and Analytics Engine, which cost nothing extra today. On Workers Free, Hyperdrive also shows its daily limit.
 - Requests per day and errors this period: for your Workers, or for your domains if you don't use Workers.
 - What your plans cost, including paid plans for domains.
 - Only what you use: a product without usage, stored data or spend this period is left out.
@@ -57,18 +58,18 @@ Middle-click the widget to refresh. In the panel, the arrow keys move between pr
 
 `cf` decides how your login is stored, and this plugin doesn't change that.
 
-- **In the system keyring**, `cf`'s default where one is available: the plugin never sees your token. Every query goes through `cf sql query`, which can't read Builds or Containers, R2 reads and writes separately, Durable Objects active time, rows and storage, or how much domain traffic was cached. It also leaves out older days, for some products after about two weeks, so later in a billing period usage and estimated spend can be too low. The panel says when that may be so, and points out the other main gaps.
+- **In the system keyring**, `cf`'s default where one is available: the plugin never sees your token. Every query goes through `cf sql query`, which can't read Builds, Containers, Vectorize, Browser Run, Stream, Email Sending or Analytics Engine, R2 reads and writes separately, Durable Objects active time, rows and storage, or how much domain traffic was cached. It also leaves out older days, for some products after about two weeks, so later in a billing period usage and estimated spend can be too low. The panel says when that may be so, and points out the other main gaps.
 - **In `cf`'s own login file, or as `CLOUDFLARE_API_TOKEN`**: everything listed above. The plugin reads the token to query Cloudflare's GraphQL Analytics API, which `cf` has no command for.
 
 ## How the figures work
 
-Where your account has spend policies for Workers and Durable Objects, their spend is Cloudflare's own running balance. Everything else is an estimate: usage times list price, past the included amount. Projections assume the rest of the period goes like the part so far. Prices are written into the plugin and were checked on 2026-12-22, so they can fall behind.
+Where your account has spend policies for Workers and Durable Objects, their spend is Cloudflare's own running balance. Everything else is an estimate: usage times list price, past the included amount. Projections assume the rest of the period goes like the part so far. Prices are written into the plugin and were checked on 2026-12-22, or 2026-12-30 for Vectorize, Browser Run, Stream, Realtime, Email Sending and Durable Objects key-value storage, so they can fall behind.
 
-Not counted: products not listed above, container network egress, Durable Objects key-value storage, per-item fees such as extra databases, taxes and discounts. Plan fees are shown separately. The invoice is what counts.
+Not counted: products not listed above, container network egress, extra concurrent browsers in Browser Run, Stream storage, per-item fees such as extra databases, taxes and discounts. Plan fees are shown separately. The invoice is what counts.
 
 If your login isn't allowed to read a product, its section says "no permission" and the rest still works. If it can't read the account's subscriptions, no prices are shown unless you set the plan yourself.
 
-KV, Queues, Workers AI, Pages Functions and R2 Infrequent Access have been tested with invented data only, as have accounts with several logins. Reports from people who use them are welcome.
+KV, Queues, Workers AI, Vectorize, Browser Run, Stream, Realtime, Email Sending, Hyperdrive, Pages Functions, Durable Objects key-value storage and R2 Infrequent Access have been tested with invented data only, as have accounts with several logins. Reports from people who use them are welcome.
 
 ## Network, files and privacy
 

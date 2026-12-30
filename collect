@@ -420,6 +420,11 @@ def by(rows, dimension, *fields):
     return out
 
 
+def counts(rows):
+    """Rows of a dataset that only has a count, with that as their sum of requests, as cf sql gives it."""
+    return [r if "sum" in r else {**r, "sum": {"requests": r.get("count") or 0}} for r in rows]
+
+
 def total(table, field):
     return sum(entry[field] for entry in table.values())
 
@@ -464,7 +469,9 @@ def spike(requests, errors):
 # ---- Products. Prices are for Workers Paid, checked 2026-12-22 against
 # https://developers.cloudflare.com/workers/platform/pricing/ and, for R2, Builds
 # and Workers AI, /r2/pricing/, /workers/ci-cd/builds/limits-and-pricing/ and
-# /workers-ai/platform/pricing/.
+# /workers-ai/platform/pricing/. Checked 2026-12-30: Vectorize, Browser Run, Stream,
+# Email Sending, Realtime, Hyperdrive, Analytics Engine and key-value storage in
+# Durable Objects, each on its own pricing page.
 #
 # build(data, names, ctx) gets the query's result, the cf list and the Context,
 # and returns {"headline": [values], "rows": [...], "meters": [...]} plus
@@ -549,9 +556,12 @@ OBJECTS_QUERY = account_query("""
     recent: durableObjectsInvocationsAdaptiveGroups(LIMIT, filter: {datetime_geq: $recent}) {
       dimensions { status } sum { requests errors } }
     periodic: durableObjectsPeriodicGroups(LIMIT, filter: {date_geq: $d}) {
-      dimensions { namespaceId } sum { duration rowsRead rowsWritten inboundWebsocketMsgCount } }
+      dimensions { namespaceId } sum { duration rowsRead rowsWritten inboundWebsocketMsgCount
+        storageReadUnits storageWriteUnits storageDeletes } }
     stored: durableObjectsSqlStorageGroups(LIMIT, filter: {date_geq: $d}) {
-      dimensions { date namespaceId } max { storedBytes } }""")
+      dimensions { date namespaceId } max { storedBytes } }
+    keyValue: durableObjectsStorageGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { date } max { storedBytes } }""")
 
 
 def without_hangups(rows):
@@ -560,8 +570,11 @@ def without_hangups(rows):
 
 def build_objects(data, names, ctx):
     calls = by(without_hangups(data["calls"]), "namespaceId", "requests", "errors")
-    periodic = by(data.get("periodic", []), "namespaceId", "duration", "rowsRead", "rowsWritten", "inboundWebsocketMsgCount")
+    periodic = by(data.get("periodic", []), "namespaceId", "duration", "rowsRead", "rowsWritten", "inboundWebsocketMsgCount",
+                  "storageReadUnits", "storageWriteUnits", "storageDeletes")
     stored = latest(data.get("stored", []), "namespaceId", "storedBytes")
+    # The older key-value kind of object, stored apart and known for the whole account only.
+    key_value = [r["max"].get("storedBytes") or 0 for r in sorted(data.get("keyValue", []), key=lambda r: r["dimensions"]["date"])][-1:]
     # Hibernation events are incoming WebSocket messages, billed 20 to 1.
     messages = sum(r["sum"].get("requests") or 0 for r in data["calls"] if r["dimensions"].get("type") == "hibernation")
     requests = total(calls, "requests")
@@ -585,7 +598,12 @@ def build_objects(data, names, ctx):
                    meter("GB-s active", total(periodic, "duration"), 400e3, 12.50, 1e6, whole=True, free=(13e3, "day")),
                    meter("rows read", total(periodic, "rowsRead"), 25e9, 0.001, 1e6, free=(5e6, "day")),
                    meter("rows written", total(periodic, "rowsWritten"), 50e6, 1.00, 1e6, free=(100e3, "day")),
-                   meter("stored", sum(stored.values()), 5 * GB, 0.20, GB, "bytes", level=True, free=(5 * GB, "total"))],
+                   meter("stored", sum(stored.values()), 5 * GB, 0.20, GB, "bytes", level=True, free=(5 * GB, "total")),
+                   # Workers Free can't have these.
+                   meter("key-value reads", total(periodic, "storageReadUnits"), 1e6, 0.20, 1e6, free=False),
+                   meter("key-value writes", total(periodic, "storageWriteUnits"), 1e6, 1.00, 1e6, free=False),
+                   meter("key-value deletes", total(periodic, "storageDeletes"), 1e6, 1.00, 1e6, free=False),
+                   meter("key-value stored", sum(key_value), GB, 0.20, GB, "bytes", level=True, free=False)],
         "alerts": alerts,
         "note": "" if "stored" in data else "With a login in the system keyring, only requests can be read here: not active time, rows or storage.",
     }
@@ -744,6 +762,109 @@ def build_ai(data, names, ctx):
             "meters": [meter("neurons", today, AI_DAILY, 0.011, 1e3, daily=True, over=over, free=(AI_DAILY, "day"))]}
 
 
+VECTORIZE_QUERY = account_query("""
+    usage: vectorizeV2QueriesAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { indexName } sum { queriedVectorDimensions } }
+    stored: vectorizeV2StorageAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { date indexName } max { storedVectorDimensions } }""")
+
+
+def build_vectorize(data, names, ctx):
+    usage = by(data["usage"], "indexName", "queriedVectorDimensions")
+    stored = latest(data["stored"], "indexName", "storedVectorDimensions")
+    queried = total(usage, "queriedVectorDimensions")
+    rows = [{"name": text(key), "path": "ai/vectorize",
+             "values": [value(usage.get(key, {"queriedVectorDimensions": 0})["queriedVectorDimensions"], suffix="queried"),
+                        value(stored.get(key, 0), suffix="stored")]} for key in set(usage) | set(stored)]
+    return {"headline": [value(queried, suffix="dimensions queried")],
+            "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])),
+            "meters": [meter("dimensions queried", queried, 50e6, 0.01, 1e6, free=(30e6, "month")),
+                       meter("dimensions stored", sum(stored.values()), 10e6, 0.05, 100e6, level=True, free=(5e6, "total"))]}
+
+
+BROWSER_QUERY = account_query("""
+    usage: browserRenderingBrowserTimeUsageAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { date } sum { totalSessionDurationMs } }""")
+
+
+def build_browser(data, names, ctx):
+    used = sum(r["sum"].get("totalSessionDurationMs") or 0 for r in data["usage"])
+    return {"headline": [value(used, "ms")], "rows": [],
+            "meters": [meter("browser time", used, 10 * 3600e3, 0.09, 3600e3, "ms", free=(600e3, "day"))],
+            "note": "Extra concurrent browsers aren't priced here."}
+
+
+STREAM_QUERY = account_query("""
+    usage: streamMinutesViewedAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { date } sum { minutesViewed } }""")
+
+
+def build_stream(data, names, ctx):
+    minutes = sum(r["sum"].get("minutesViewed") or 0 for r in data["usage"])
+    return {"headline": [value(minutes, suffix="minutes delivered")], "rows": [],
+            "meters": [meter("minutes delivered", minutes, 0, 1.00, 1e3)],
+            "note": "Storage is paid for in advance, so it isn't counted here."}
+
+
+# An email has a row for each thing that happens to it, so only the last is counted.
+# Those to the account's own verified addresses are free.
+EMAIL_QUERY = account_query("""
+    usage: emailSendingAdaptiveGroups(LIMIT, filter: {date_geq: $d, isLastEvent: 1, isVerifiedRecipient: 0}) {
+      dimensions { sendingDomain } count }""")
+
+
+def build_email(data, names, ctx):
+    usage = by(counts(data["usage"]), "sendingDomain", "requests")
+    sent = total(usage, "requests")
+    return {"headline": [value(sent, suffix="emails")],
+            "rows": [{"name": text(key), "path": "email-service/sending", "values": [value(u["requests"], suffix="emails")]}
+                     for key, u in sorted(usage.items(), key=lambda kv: (-kv[1]["requests"], kv[0]))],
+            "meters": [meter("emails", sent, 3e3, 0.35, 1e3, free=False)]}
+
+
+REALTIME_QUERY = account_query("""
+    sfu: callsUsageAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { date } sum { egressBytes } }
+    turn: callsTurnUsageAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { date } sum { egressBytes } }""")
+
+
+def build_realtime(data, names, ctx):
+    sent = {part: sum(r["sum"].get("egressBytes") or 0 for r in data[part]) for part in ("sfu", "turn")}
+    return {"headline": [value(sum(sent.values()), "bytes", "sent")],
+            "rows": [{"name": part.upper(), "path": "realtime/" + part, "values": [value(n, "bytes")]} for part, n in sent.items() if n],
+            "meters": [meter("sent", sum(sent.values()), 1000 * GB, 0.05, GB, "bytes")]}
+
+
+HYPERDRIVE_QUERY = account_query("""
+    usage: hyperdriveQueriesAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { configId } count }""")
+
+
+def build_hyperdrive(data, names, ctx):
+    usage = by(counts(data["usage"]), "configId", "requests")
+    known = {x.get("id"): x.get("name") for x in names}
+    rows = [{"name": text(known.get(key) or key), "path": "workers/hyperdrive",
+             "values": [value(usage.get(key, {"requests": 0})["requests"], suffix="queries")]} for key in set(known) | set(usage)]
+    return {"headline": [value(total(usage, "requests"), suffix="queries")],
+            "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])),
+            # Unlimited on Workers Paid, so only Free has something to measure against.
+            "meters": [meter("queries", total(usage, "requests"), 0, 0, free=(100e3, "day"))] if ctx.plan == "free" else []}
+
+
+ANALYTICS_QUERY = account_query("""
+    usage: workersAnalyticsEngineAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { dataset } count }""")
+
+
+def build_analytics(data, names, ctx):
+    usage = by(counts(data["usage"]), "dataset", "requests")
+    return {"headline": [value(total(usage, "requests"), suffix="data points")],
+            "rows": [{"name": text(key), "path": "workers", "values": [value(u["requests"], suffix="data points")]}
+                     for key, u in sorted(usage.items(), key=lambda kv: (-kv[1]["requests"], kv[0]))],
+            "meters": [], "note": "Cloudflare doesn't bill for this yet."}
+
+
 CONTAINERS_QUERY = account_query("""
     usage: containersUsageAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
       dimensions { applicationId } sum { cpuTimeSec allocatedMemory allocatedDisk txBytes } }""")
@@ -814,24 +935,32 @@ PRODUCTS = [
     ("objects", "Durable Objects", OBJECTS_QUERY, build_objects, (("durable-objects", "namespaces", "list"), 100, 5), "durable_objects"),
     ("queues", "Queues", QUEUES_QUERY, build_queues, (("queues", "list"), 100, 5), None),
     ("ai", "Workers AI", AI_QUERY, build_ai, None, None),
+    ("vectorize", "Vectorize", VECTORIZE_QUERY, build_vectorize, None, None),
+    ("browser", "Browser Run", BROWSER_QUERY, build_browser, None, None),
+    ("hyperdrive", "Hyperdrive", HYPERDRIVE_QUERY, build_hyperdrive, (("hyperdrive", "list"), 0, 1), None),
+    ("analytics", "Analytics Engine", ANALYTICS_QUERY, build_analytics, None, None),
+    ("stream", "Stream", STREAM_QUERY, build_stream, None, None),
+    ("realtime", "Realtime", REALTIME_QUERY, build_realtime, None, None),
+    ("email", "Email Sending", EMAIL_QUERY, build_email, None, None),
     ("containers", "Containers", CONTAINERS_QUERY, build_containers, (("containers", "applications", "list"), 0, 1), None),
     ("builds", "Builds", BUILDS_QUERY, build_builds, None, None),
     ("domains", "Domains", DOMAINS_QUERY, build_domains, ZONES, None),
 ]
 # Products whose Free limits are per day, so Free accounts need today's usage too.
-DAILY = {"workers", "d1", "kv", "objects", "queues"}
+DAILY = {"workers", "d1", "kv", "objects", "queues", "browser", "hyperdrive"}
 # Whose requests the panel leads with and charts: the first of these in use.
 TRAFFIC = ("workers", "domains")
 
 
 # ---- The same data by way of `cf sql query`, for logins only cf can read. It has
-# no Builds, and nothing to price Containers by; R2 and Durable Objects lack parts.
+# no Builds, and nothing to price Containers, Vectorize, Browser Run, Stream or Email
+# Sending by; Analytics Engine has a table per dataset; R2 and Durable Objects lack parts.
 
 SQL_REACH = timedelta(days=32) - timedelta(hours=1)  # how far back it can be asked, with some room
 # How far back it has everything. Older days are left out without a word, from a different
 # day for each dataset: on 2026-12-30, D1 went back 14 days, Workers and domains 18.
 SQL_SURE = timedelta(days=13)
-SQL_MISSING = {"containers", "builds"}
+SQL_MISSING = {"containers", "builds", "vectorize", "browser", "stream", "email", "analytics"}
 # Left out if it fails: on 2026-12-22 every query of KV storage got a 503.
 SQL_OPTIONAL = {("kv", "stored")}
 FAILED = "countIf(%s NOT IN ('success', " + ", ".join("'%s'" % s for s in sorted(HANGUPS)) + "))"
@@ -865,6 +994,11 @@ SQL = {
         "usage": ("events.queuesMessages", {"date": DATE, "queueId": "queueId"}, {"billableOperations": "SUM(numBillableOperations)"})},
     "ai": {
         "usage": ("events.aiInference", {"date": DATE, "modelId": "modelId"}, {"totalNeurons": "SUM(neurons)"})},
+    "realtime": {
+        "sfu": ("events.callsUsage", {"date": DATE}, {"egressBytes": "SUM(egressBytes)"}),
+        "turn": ("events.callsTurnUsage", {"date": DATE}, {"egressBytes": "SUM(egressBytes)"})},
+    "hyperdrive": {
+        "usage": ("events.hyperdriveEvents", {"date": DATE, "configId": "configId"}, {"requests": "COUNT(*)"})},
     "domains": {  # what visitors asked for, not what Workers fetched on the way
         "traffic": ("events.httpRequests", {"date": DATE, "zoneTag": "zoneTag"},
                     {"requests": "COUNT(*)", "bytes": "SUM(edgeResponseBytes)", "errors": "countIf(edgeResponseStatus >= 500)"})},

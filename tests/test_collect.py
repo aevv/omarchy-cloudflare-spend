@@ -27,6 +27,8 @@ EMPTY = {
     "workers": {"workers": [], "hours": [], "pages": [], "pageHours": []}, "r2": {"calls": [], "stored": []}, "d1": {"usage": [], "stored": []},
     "objects": {"calls": [], "recent": [], "periodic": [], "stored": []}, "containers": {"usage": []},
     "builds": {"usage": []}, "domains": [], "kv": {"usage": [], "stored": []}, "queues": {"usage": []}, "ai": {"usage": []},
+    "vectorize": {"usage": [], "stored": []}, "realtime": {"sfu": [], "turn": []},
+    **{key: {"usage": []} for key in ("browser", "hyperdrive", "analytics", "stream", "email")},
 }
 
 
@@ -322,6 +324,41 @@ class Tests(unittest.TestCase):
             with mock.patch.object(c, "period", lambda *_: (datetime(2026, 12, first, tzinfo=timezone.utc), datetime(2027, 1, 8, tzinfo=timezone.utc), True)):
                 r = c.build("a" * 32, {}, [], now, PAID, keyring=keyring)
             self.assertEqual((r["daysMissing"], r["truncated"]), (answer, False))
+
+    def test_products_that_need_a_price(self):
+        counted = lambda n, **dims: {"dimensions": dims, "count": n}
+        held = lambda day, field, n, **dims: {"dimensions": {"date": day, **dims}, "max": {field: n}}
+        r = build(vectorize={"usage": [row({"indexName": "a"}, queriedVectorDimensions=150e6)],
+                             "stored": [held("2026-12-17", "storedVectorDimensions", 110e6, indexName="a"), held("2026-12-10", "storedVectorDimensions", 9e9, indexName="a")]},
+                  browser={"usage": [row({"date": "2026-12-10"}, totalSessionDurationMs=50 * 3600e3)]},
+                  stream={"usage": [row({"date": "2026-12-10"}, minutesViewed=2500)]},
+                  realtime={"sfu": [row({"date": "2026-12-10"}, egressBytes=900e9)], "turn": [row({"date": "2026-12-10"}, egressBytes=300e9)]},
+                  email={"usage": [counted(4000, sendingDomain="a.net"), counted(1000, sendingDomain="b.net")]},
+                  hyperdrive={"usage": [counted(7e6, configId="h")]}, analytics={"usage": [counted(80e6, dataset="d")]},
+                  objects={"periodic": [row({"namespaceId": "n"}, storageReadUnits=3e6, storageWriteUnits=2e6, storageDeletes=1e6)],
+                           "keyValue": [held("2026-12-17", "storedBytes", 6e9), held("2026-12-10", "storedBytes", 90e9)]},
+                  names={"hyperdrive": [{"id": "h", "name": "orders"}]})
+        # Vectorize: 100M queried past 50M, 100M stored past 10M. Browser Run is the 50 h example in Cloudflare's docs.
+        for key, spend in (("vectorize", 1.05), ("browser", 3.60), ("stream", 2.50), ("realtime", 10.0), ("email", 0.70), ("hyperdrive", 0), ("analytics", 0), ("objects", 0.40 + 1.00 + 1.00)):
+            self.assertAlmostEqual(section(r, key)["spend"], spend, msg=key)
+        self.assertEqual([x["name"] for x in section(r, "realtime")["rows"]], ["SFU", "TURN"])
+        self.assertEqual([x["name"] for x in section(r, "hyperdrive")["rows"]], ["orders"])
+        self.assertEqual(section(r, "analytics")["headline"][0]["n"], 80e6)
+        self.assertEqual([a for a in r["alerts"] if "Hyperdrive" in a or "Analytics" in a], [])
+
+    def test_those_products_on_workers_free(self):
+        usage = {"browser": {"usage": [row({"date": "2026-12-18"}, totalSessionDurationMs=540e3)]},
+                 "hyperdrive": {"usage": [{"dimensions": {"configId": "h"}, "count": 50e3}]}}
+        r = build(subscriptions=[], today=usage, stream={"usage": [row({"date": "2026-12-10"}, minutesViewed=1000)]},
+                  email={"usage": [{"dimensions": {"sendingDomain": "a.net"}, "count": 9000}]}, **usage)
+        self.assertEqual([(m["share"], m["today"]) for k in ("browser", "hyperdrive") for m in section(r, k)["meters"]], [(0.9, True), (0.5, True)])
+        self.assertEqual(section(r, "email")["meters"], [])
+        self.assertAlmostEqual(r["spend"]["total"], 1.0)  # Stream is paid for on any plan
+
+    def test_realtime_and_hyperdrive_with_a_login_in_the_keyring(self):
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d 00:00:00")
+        r, _ = self.through_sql({"events.callsTurnUsage": [{"date": day, "egressBytes": 5e9}], "events.hyperdriveEvents": [{"date": day, "configId": "h", "requests": 12}]})
+        self.assertEqual([(s["key"], s["headline"][0]["n"], s["error"]) for s in r["sections"]], [("hyperdrive", 12, ""), ("realtime", 5e9, "")])
 
     def test_which_logins_are_in_the_keyring(self):
         for source, answer in (("OAuth token from /h/.config/cloudflare/config/default.enc", True), ("OAuth token from /h/a b/work.enc", True),
