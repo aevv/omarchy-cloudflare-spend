@@ -28,7 +28,8 @@ EMPTY = {
     "objects": {"calls": [], "recent": [], "periodic": [], "stored": []}, "containers": {"usage": []},
     "builds": {"usage": []}, "domains": [], "kv": {"usage": [], "stored": []}, "queues": {"usage": []}, "ai": {"usage": []},
     "vectorize": {"usage": [], "stored": []}, "realtime": {"sfu": [], "turn": []},
-    **{key: {"usage": []} for key in ("browser", "hyperdrive", "analytics", "stream", "email")},
+    "images": {"images": [], "media": []}, "pipelines": {"read": [], "written": []},
+    **{key: {"usage": []} for key in ("workflows", "browser", "hyperdrive", "analytics", "stream", "email")},
 }
 
 
@@ -345,6 +346,37 @@ class Tests(unittest.TestCase):
         self.assertEqual([x["name"] for x in section(r, "hyperdrive")["rows"]], ["orders"])
         self.assertEqual(section(r, "analytics")["headline"][0]["n"], 80e6)
         self.assertEqual([a for a in r["alerts"] if "Hyperdrive" in a or "Analytics" in a], [])
+
+    def test_images_are_billed_by_the_month_and_only_on_their_own_plan(self):
+        made = {"images": [{"date": "2026-12-17", "transformations": 8000}, {"date": "2026-12-16", "transformations": 7000}, {"date": "2026-11-30", "transformations": 90e3}],
+                "media": [{"date": "2026-12-17", "transformations": 1000}]}
+        plan = subscription("images_any", component_values=[{"name": "image_unique_transformations", "value": 1}])
+        for subscriptions, spend in ((PAID, 0), (PAID + [plan], 2.0), ([plan], 2.0)):
+            s = section(build(subscriptions=subscriptions, images=made), "images")
+            self.assertEqual((s["headline"][0]["n"], s["meters"][0]["share"]), (9000, 1.8))
+            self.assertAlmostEqual(s["spend"], spend)
+
+    def test_workflow_steps(self):
+        used = {"usage": [row({"workflowName": "a"}, allStepCount=600e3), row({"workflowName": "b"}, allStepCount=100e3)]}
+        s = section(build(workflows=used), "workflows")
+        self.assertEqual([x["name"] for x in s["rows"]], ["a", "b"])
+        self.assertAlmostEqual(s["spend"], 1.60)
+        free = section(build(subscriptions=[], workflows=used, today={"workflows": {"usage": [row({"workflowName": "a"}, allStepCount=1500)]}}), "workflows")
+        self.assertEqual((free["meters"][0]["share"], free["meters"][0]["today"], free["spend"]), (0.5, True, 0))
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d 00:00:00")
+        r, _ = self.through_sql({"events.workflows": [{"date": day, "workflowName": "a", "allStepCount": 12}]})
+        self.assertEqual([(x["key"], x["headline"][0]["n"]) for x in r["sections"]], [("workflows", 12)])
+
+    def test_pipelines_by_format(self):
+        used = {"read": [row({"pipelineId": "p"}, bytesIn=500e9)], "written": [row({"sinkId": "i"}, uncompressedBytesWritten=300e9)]}
+        price = lambda sinks, **more: section(build(pipelines={**used, **more}, names={"pipelines": c.plain_names(sinks)}), "pipelines")["spend"]
+        iceberg, plain = {"id": "i", "name": "lake", "format": {"type": "parquet"}}, {"id": "j", "name": "logs", "format": {"type": "json"}}
+        self.assertAlmostEqual(price([iceberg]), 33.0)  # the example in Cloudflare's docs
+        self.assertAlmostEqual(price([]), 33.0)  # unknown format: the dearer price
+        self.assertAlmostEqual(price([{**iceberg, "format": {"type": "json"}}]), 18 + 7.5)
+        both = [row({"sinkId": k}, uncompressedBytesWritten=100e9) for k in "ij"]
+        self.assertAlmostEqual(price([iceberg, plain], written=both), 18 + 150 * 0.045)
+        self.assertEqual(c.plain_names(c.plain_names([plain])), [{"id": "j", "name": "logs", "format": "json"}])  # as reread from the cache
 
     def test_those_products_on_workers_free(self):
         usage = {"browser": {"usage": [row({"date": "2026-12-18"}, totalSessionDurationMs=540e3)]},

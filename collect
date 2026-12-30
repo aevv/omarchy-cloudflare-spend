@@ -62,7 +62,7 @@ GIB = 2 ** 30
 
 NAMES_FOR = 3600      # seconds to reuse the lists of resource names
 NAME_FIELDS = ("id", "uuid", "name", "class", "script", "file_size", "title", "queue_id", "queue_name",
-               "production_script_name", "preview_script_name")
+               "production_script_name", "preview_script_name", "format")
 ZONES_PER_QUERY = 10  # Cloudflare's limit
 
 NEAR = 0.8            # share of a spend threshold or allowance that raises an alert
@@ -293,7 +293,8 @@ def cache_path():
 
 def plain_names(found):
     """Just the fields the panel uses, and only simple values."""
-    return [{k: x[k] for k in NAME_FIELDS if isinstance(x.get(k), (str, int, float))} for x in found if isinstance(x, dict)]
+    flat = lambda x: {**x, "format": x["format"].get("type")} if isinstance(x.get("format"), dict) else x  # a Pipelines sink's
+    return [{k: x[k] for k in NAME_FIELDS if isinstance(x.get(k), (str, int, float))} for x in map(flat, (x for x in found if isinstance(x, dict)))]
 
 
 def load_cache():
@@ -470,7 +471,7 @@ def spike(requests, errors):
 # https://developers.cloudflare.com/workers/platform/pricing/ and, for R2, Builds
 # and Workers AI, /r2/pricing/, /workers/ci-cd/builds/limits-and-pricing/ and
 # /workers-ai/platform/pricing/. Checked 2026-12-30: Vectorize, Browser Run, Stream,
-# Email Sending, Realtime, Hyperdrive, Analytics Engine and key-value storage in
+# Images, Pipelines, Email Sending, Realtime, Hyperdrive, Analytics Engine and key-value storage in
 # Durable Objects, each on its own pricing page.
 #
 # build(data, names, ctx) gets the query's result, the cf list and the Context,
@@ -479,9 +480,10 @@ def spike(requests, errors):
 # section is hidden, even if the account has such resources.
 
 class Context:
-    def __init__(self, now, start, end, plan="paid", r2_since=None):
+    def __init__(self, now, start, end, plan="paid", r2_since=None, images_paid=False):
         self.now, self.start, self.end, self.plan = now, start, end, plan
         self.r2_since = r2_since  # when the R2 subscription started, if known
+        self.images_paid = images_paid  # Images has a plan of its own
         self.midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
         self.day_elapsed = max((now - self.midnight) / timedelta(days=1), 1 / 24)
         # The first hours of a period would project wildly from almost nothing.
@@ -762,6 +764,23 @@ def build_ai(data, names, ctx):
             "meters": [meter("neurons", today, AI_DAILY, 0.011, 1e3, daily=True, over=over, free=(AI_DAILY, "day"))]}
 
 
+# allStepCount is what's billed: a test on 2026-12-30 showed that stepCount leaves out
+# sleeps, that neither counts retries, and that runs are already in Workers' requests.
+WORKFLOWS_QUERY = account_query("""
+    usage: workflowsAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { workflowName } sum { allStepCount } }""")
+
+
+def build_workflows(data, names, ctx):
+    usage = by(data["usage"], "workflowName", "allStepCount")
+    steps = total(usage, "allStepCount")
+    return {"headline": [value(steps, suffix="steps")],
+            "rows": [{"name": text(key), "path": "workers/workflows", "values": [value(u["allStepCount"], suffix="steps")]}
+                     for key, u in sorted(usage.items(), key=lambda kv: (-kv[1]["allStepCount"], kv[0]))],
+            "meters": [meter("steps", steps, 500e3, 0.80, 100e3, free=(3e3, "day"))],
+            "note": "Requests and CPU time are in with Workers. Storage isn't counted here."}
+
+
 VECTORIZE_QUERY = account_query("""
     usage: vectorizeV2QueriesAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
       dimensions { indexName } sum { queriedVectorDimensions } }
@@ -804,6 +823,45 @@ def build_stream(data, names, ctx):
     return {"headline": [value(minutes, suffix="minutes delivered")], "rows": [],
             "meters": [meter("minutes delivered", minutes, 0, 1.00, 1e3)],
             "note": "Storage is paid for in advance, so it isn't counted here."}
+
+
+# Each row is that day's running total since the start of the calendar month.
+IMAGES_QUERY = account_query("""
+    images: imagesUniqueTransformationsAccumulatedSinceStartOfMonth(LIMIT, filter: {date_geq: $d}) { date transformations }
+    media: mediaUniqueTransformationsAccumulatedSinceStartOfMonth(LIMIT, filter: {date_geq: $d}) { date transformations }""")
+
+
+def build_images(data, names, ctx):
+    month = ctx.now.strftime("%Y-%m")
+    # Images and media share one allowance.
+    made = sum(max((r["transformations"] or 0 for r in data[part] if r["date"].startswith(month)), default=0) for part in ("images", "media"))
+    return {"headline": [value(made, suffix="transformations")], "rows": [],
+            # Without a paid Images plan, going over is refused rather than billed.
+            # As a level: it runs by the calendar month, so the period can't project it.
+            "meters": [meter("transformations", made, 5e3, 0.50 if ctx.images_paid else 0, 1e3, level=True)],
+            "note": "Counted by calendar month. Images stored and delivered aren't counted here."}
+
+
+PIPELINES_QUERY = account_query("""
+    read: pipelinesOperatorAdaptiveGroups(LIMIT, filter: {date_geq: $d, streamId_neq: ""}) {
+      dimensions { pipelineId } sum { bytesIn } }
+    written: pipelinesSinkAdaptiveGroups(LIMIT, filter: {date_geq: $d}) {
+      dimensions { sinkId } sum { uncompressedBytesWritten } }""")
+
+
+def build_pipelines(data, names, ctx):
+    written = by(data["written"], "sinkId", "uncompressedBytesWritten")
+    known = {x.get("id"): x for x in names}
+    read, delivered = sum(r["sum"].get("bytesIn") or 0 for r in data["read"]), total(written, "uncompressedBytesWritten")
+    # JSON is half the price of Parquet and Iceberg, but they share the included amount,
+    # so what's past it is priced at the mix. A sink of unknown format takes the dearer price.
+    dollars = sum(w["uncompressedBytesWritten"] * (0.03 if known.get(key, {}).get("format") == "json" else 0.06) for key, w in written.items())
+    rows = [{"name": text(known.get(key, {}).get("name") or key), "path": "",
+             "values": [value(w["uncompressedBytesWritten"], "bytes", "delivered")]} for key, w in written.items()]
+    return {"headline": [value(read, "bytes", "read")],
+            "rows": sorted(rows, key=lambda r: (-r["values"][0]["n"], r["name"])),
+            "meters": [meter("transformed", read, 50 * GB, 0.04, GB, "bytes", free=False),
+                       meter("delivered", delivered, 50 * GB, dollars / delivered if delivered else 0.06, GB, "bytes", free=False)]}
 
 
 # An email has a row for each thing that happens to it, so only the last is counted.
@@ -933,12 +991,15 @@ PRODUCTS = [
     ("d1", "D1", D1_QUERY, build_d1, (("d1", "list"), 1000, 1), None),
     ("kv", "KV", KV_QUERY, build_kv, (("kv", "namespaces", "list"), 1000, 1), None),
     ("objects", "Durable Objects", OBJECTS_QUERY, build_objects, (("durable-objects", "namespaces", "list"), 100, 5), "durable_objects"),
+    ("workflows", "Workflows", WORKFLOWS_QUERY, build_workflows, None, None),
     ("queues", "Queues", QUEUES_QUERY, build_queues, (("queues", "list"), 100, 5), None),
     ("ai", "Workers AI", AI_QUERY, build_ai, None, None),
     ("vectorize", "Vectorize", VECTORIZE_QUERY, build_vectorize, None, None),
     ("browser", "Browser Run", BROWSER_QUERY, build_browser, None, None),
     ("hyperdrive", "Hyperdrive", HYPERDRIVE_QUERY, build_hyperdrive, (("hyperdrive", "list"), 0, 1), None),
     ("analytics", "Analytics Engine", ANALYTICS_QUERY, build_analytics, None, None),
+    ("pipelines", "Pipelines", PIPELINES_QUERY, build_pipelines, (("pipelines", "sinks", "list"), 100, 5), None),
+    ("images", "Images", IMAGES_QUERY, build_images, None, None),
     ("stream", "Stream", STREAM_QUERY, build_stream, None, None),
     ("realtime", "Realtime", REALTIME_QUERY, build_realtime, None, None),
     ("email", "Email Sending", EMAIL_QUERY, build_email, None, None),
@@ -947,20 +1008,20 @@ PRODUCTS = [
     ("domains", "Domains", DOMAINS_QUERY, build_domains, ZONES, None),
 ]
 # Products whose Free limits are per day, so Free accounts need today's usage too.
-DAILY = {"workers", "d1", "kv", "objects", "queues", "browser", "hyperdrive"}
+DAILY = {"workers", "d1", "kv", "objects", "queues", "workflows", "browser", "hyperdrive"}
 # Whose requests the panel leads with and charts: the first of these in use.
 TRAFFIC = ("workers", "domains")
 
 
 # ---- The same data by way of `cf sql query`, for logins only cf can read. It has
-# no Builds, and nothing to price Containers, Vectorize, Browser Run, Stream or Email
-# Sending by; Analytics Engine has a table per dataset; R2 and Durable Objects lack parts.
+# no Builds, and nothing used here to price Containers, Vectorize, Browser Run, Images,
+# Pipelines, Stream or Email Sending by; Analytics Engine has a table per dataset; R2 and Durable Objects lack parts.
 
 SQL_REACH = timedelta(days=32) - timedelta(hours=1)  # how far back it can be asked, with some room
 # How far back it has everything. Older days are left out without a word, from a different
 # day for each dataset: on 2026-12-30, D1 went back 14 days, Workers and domains 18.
 SQL_SURE = timedelta(days=13)
-SQL_MISSING = {"containers", "builds", "vectorize", "browser", "stream", "email", "analytics"}
+SQL_MISSING = {"containers", "builds", "vectorize", "browser", "stream", "email", "analytics", "images", "pipelines"}
 # Left out if it fails: on 2026-12-22 every query of KV storage got a 503.
 SQL_OPTIONAL = {("kv", "stored")}
 FAILED = "countIf(%s NOT IN ('success', " + ", ".join("'%s'" % s for s in sorted(HANGUPS)) + "))"
@@ -994,6 +1055,8 @@ SQL = {
         "usage": ("events.queuesMessages", {"date": DATE, "queueId": "queueId"}, {"billableOperations": "SUM(numBillableOperations)"})},
     "ai": {
         "usage": ("events.aiInference", {"date": DATE, "modelId": "modelId"}, {"totalNeurons": "SUM(neurons)"})},
+    "workflows": {
+        "usage": ("events.workflows", {"date": DATE, "workflowName": "workflowName"}, {"allStepCount": "SUM(allStepCountDiff)"})},
     "realtime": {
         "sfu": ("events.callsUsage", {"date": DATE}, {"egressBytes": "SUM(egressBytes)"}),
         "turn": ("events.callsTurnUsage", {"date": DATE}, {"egressBytes": "SUM(egressBytes)"})},
@@ -1161,7 +1224,10 @@ def build(account, results, policies, now, subscriptions=None, plan="auto", acco
     start, end, exact = period(subscriptions, policies, now)
     plan = find_plan(subscriptions, policies) if plan == "auto" else plan
     since = [when(s.get("created_date")) for s in subscriptions or [] if rate_plan(s).get("id") == "r2_paid"]
-    ctx = Context(now, start, end, plan, since[0].date() if since and since[0] else None)
+    # Known by what it charges for, as there are several Images plans.
+    images_paid = any(isinstance(part, dict) and part.get("name") == "image_unique_transformations"
+                      for s in subscriptions or [] for part in s.get("component_values") or [])
+    ctx = Context(now, start, end, plan, since[0].date() if since and since[0] else None, images_paid)
     sections, charts, plans = [], {}, plan_fees(subscriptions)
     spend, measured = {}, []
     projected, truncated = 0.0, False

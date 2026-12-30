@@ -795,7 +795,7 @@ Panel {
               var metered = Format.metered(root.report)
               // Workers Free says nothing about an account that doesn't use them.
               var plan = metered || root.report.plan !== "free" ? Format.planName(root.report.plan) + ". " : ""
-              var gaps = (root.report.keyring ? " Your login is in the system keyring, so Builds, Containers, Vectorize, Browser Run, Stream, Email Sending and Analytics Engine can't be read, nor can some of R2 and Durable Objects." : "")
+              var gaps = (root.report.keyring ? " Your login is in the system keyring, so Builds, Containers, Vectorize, Browser Run, Images, Pipelines, Stream, Email Sending and Analytics Engine can't be read, nor can some of R2 and Durable Objects." : "")
                 + (root.report.spend.partial ? " Some products couldn't be read." : "")
                 + (root.report.truncated ? " Some usage was cut off, so totals are low." : "")
                 + (root.report.period.exact ? "" : " Billing dates unknown, so this is the calendar month.")
