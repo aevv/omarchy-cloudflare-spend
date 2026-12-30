@@ -378,6 +378,11 @@ class Tests(unittest.TestCase):
         self.assertAlmostEqual(price([iceberg, plain], written=both), 18 + 150 * 0.045)
         self.assertEqual(c.plain_names(c.plain_names([plain])), [{"id": "j", "name": "logs", "format": "json"}])  # as reread from the cache
 
+    def test_names_are_saved_without_the_rest(self):
+        sink = {"id": "i", "name": "lake", "format": {"type": "json", "x": "SECRET"}, "config": {"credentials": {"secret_access_key": "SECRET"}}}
+        database = {"id": "h", "name": "orders", "origin": {"host": "SECRET", "user": "SECRET"}, "password": "SECRET"}
+        self.assertEqual(c.plain_names([sink, database]), [{"id": "i", "name": "lake", "format": "json"}, {"id": "h", "name": "orders"}])
+
     def test_those_products_on_workers_free(self):
         usage = {"browser": {"usage": [row({"date": "2026-12-18"}, totalSessionDurationMs=540e3)]},
                  "hyperdrive": {"usage": [{"dimensions": {"configId": "h"}, "count": 50e3}]}}
@@ -466,7 +471,8 @@ class Tests(unittest.TestCase):
         base = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "cloudflare/config")
         self.assertEqual(c.token_path("OAuth token from %s/work.json" % base), base + "/work.json")
         self.assertEqual(c.token_path("OAuth token from %s/../../x.json" % base), "")
-        self.assertEqual(c.token_path("something new"), base + "/default.json")
+        for unknown in ("something new", "none", "", "OAuth token from %s/default.enc" % base):
+            self.assertEqual(c.token_path(unknown), "")
 
     def test_zones_are_asked_for_ten_at_a_time(self):
         asked, real = [], c.graphql
@@ -573,7 +579,9 @@ class Files(unittest.TestCase):
 
     def test_token(self):
         login = "config/cloudflare/config/default.json"
-        self.put(login, json.dumps({"oauth_token": "good.token"}))
+        path = self.put(login, json.dumps({"oauth_token": "good.token"}))
+        self.assertRaises(c.Failure, c.token)  # cf didn't say it used this file
+        c.Login.source = "OAuth token from " + path
         self.assertEqual(c.token(), "good.token")
         self.put(login, json.dumps({"oauth_token": "SECRET"}), 0o644)
         self.assertRaises(c.Failure, c.token)

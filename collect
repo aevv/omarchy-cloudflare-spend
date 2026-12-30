@@ -335,10 +335,11 @@ def named(cache, account, key, source, now):
 
 
 def token_path(source):
-    """The login file cf says it used, if it is one of cf's own."""
+    """The login file cf says it used, if it is one of cf's own. Never a guess: another
+    file could be an old login, left from before cf moved it to the system keyring."""
     base = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "cloudflare", "config")
     found = re.search(r"from (/.+\.json)$", source)
-    path = os.path.normpath(found.group(1)) if found else os.path.join(base, (Login.profile or "default") + ".json")
+    path = os.path.normpath(found.group(1)) if found else ""
     return path if os.path.dirname(path) == base else ""
 
 
